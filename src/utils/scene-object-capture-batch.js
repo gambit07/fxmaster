@@ -1,3 +1,5 @@
+import { hasStandardNativeMeshMethods } from "./native-render-state.js";
+import { renderTexturePass } from "./render-texture-pass.js";
 import { logger } from "../logger.js";
 
 /** Capture compatible live objects together using their current world transforms and blend state. */
@@ -36,9 +38,7 @@ export class SceneObjectCaptureBatch {
         object.children.length ||
         object.mask ||
         object.filters?.length ||
-        object.render !== PIXI.Container.prototype.render ||
-        object._render !== Mesh.prototype._render ||
-        object._updateBatchData !== Mesh.prototype._updateBatchData
+        !hasStandardNativeMeshMethods(object, false)
       )
         return null;
       if (object.texture.baseTexture === target.baseTexture) return null;
@@ -48,7 +48,7 @@ export class SceneObjectCaptureBatch {
 
     this.objects = objects;
     try {
-      renderer.render(this.container, { renderTexture: target, clear: false, skipUpdateTransform: true });
+      renderTexturePass(renderer, this.container, { renderTexture: target, clear: false, skipUpdateTransform: true });
       return true;
     } catch (error) {
       this.failed = true;

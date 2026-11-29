@@ -1,3 +1,5 @@
+import { getSceneLevelLabel } from "../utils/compat.js";
+import { LayerSourceHighlight, resolveLayerRowSource } from "./layer-source-highlight.js";
 import { FXMasterBaseFormV2 } from "../base-form.js";
 import { packageId } from "../constants.js";
 import {
@@ -10,69 +12,12 @@ import { getDocumentLevelsSet, getSceneLevels, getSelectedSceneLevelIds } from "
 import { logger } from "../logger.js";
 
 /**
- * Apply a relative move to a stored stack uid and refresh the current window.
- *
- * @param {FxLayersManagement} application
- * @param {string|undefined} uid
- * @param {number} delta
- * @returns {Promise<void>}
- */
-async function moveStoredLayer(application, uid, delta) {
-  if (!uid || !delta) return;
-
-  const order = getNormalizedEffectStackOrder(canvas.scene);
-  const index = order.indexOf(uid);
-  if (index < 0) return;
-
-  const nextIndex = Math.max(0, Math.min(order.length - 1, index + delta));
-  if (nextIndex === index) return;
-
-  const [entry] = order.splice(index, 1);
-  order.splice(nextIndex, 0, entry);
-  await setStoredEffectStack(order, canvas.scene);
-
-  try {
-    application?.render?.(false);
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-  }
-}
-
-/**
  * Return whether the active Foundry generation supports native scene Levels.
  *
  * @returns {boolean}
  */
 function isV14Plus() {
   return (game?.release?.generation ?? 0) >= 14;
-}
-
-/**
- * Normalize the scene Level collection into an array.
- *
- * @param {Scene|null|undefined} [scene=canvas?.scene ?? null]
- * @returns {Array<any>}
- */
-function getSceneLevelDocuments(scene = canvas?.scene ?? null) {
-  return getSceneLevels(scene);
-}
-
-/**
- * Resolve a display label for a native scene Level document.
- *
- * @param {any} level
- * @returns {string}
- */
-function getSceneLevelLabel(level) {
-  const candidates = [level?.name, level?.label, level?.title, level?.id];
-
-  for (const candidate of candidates) {
-    if (candidate == null) continue;
-    const text = String(candidate).trim();
-    if (text) return text;
-  }
-
-  return String(level?.id ?? game.i18n.localize("FXMASTER.Common.Unknown"));
 }
 
 /**
@@ -92,6 +37,9 @@ function getRowLevelIds(row, scene, sceneLevelIds) {
 
   if (row?.scope === "scene") {
     const selected = getSelectedSceneLevelIds(row?.options?.levels, scene);
+    levelIds = selected?.size ? Array.from(selected) : null;
+  } else if (row?.scope === "tile") {
+    const selected = getDocumentLevelsSet(scene?.tiles?.get?.(row.ownerId));
     levelIds = selected?.size ? Array.from(selected) : null;
   } else if (row?.scope === "region") {
     const regionDocument = scene?.regions?.get?.(row?.ownerId) ?? null;
@@ -154,9 +102,9 @@ function describeRowLevels(row, scene, levelLabelMap, sceneLevelIds) {
   }
 
   return {
-    summary: labels[0],
+    summary: labels.join(", "),
     title: labels.join(", "),
-    primary: labels[0],
+    primary: labels.join(", "),
     hasAdditional: true,
     additionalTitle: labels.slice(1).join(", "),
   };
@@ -170,6 +118,7 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
   static FXMASTER_POSITION_FLAG = "dialog-position-effectlayers";
   /** @type {FxLayersManagement|undefined} */
   static #instance;
+  static #orderWrites = new foundry.utils.Semaphore(1);
 
   /**
    * Return the active layers window instance.
@@ -193,6 +142,7 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
       moveLayerUp: FxLayersManagement.moveLayerUp,
       moveLayerDown: FxLayersManagement.moveLayerDown,
       resetLayerOrder: FxLayersManagement.resetLayerOrder,
+      selectLayerSource: FxLayersManagement.selectLayerSource,
     },
     window: {
       title: "FXMASTER.Layers.Title",
@@ -216,6 +166,7 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
   static PARTS = [
     {
       template: "modules/fxmaster/templates/fx-layers-management.hbs",
+      scrollable: [".fxmaster-management-rows"],
     },
   ];
 
@@ -226,7 +177,7 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
    */
   async _prepareContext() {
     const scene = canvas.scene;
-    const sceneLevels = getSceneLevelDocuments(scene);
+    const sceneLevels = getSceneLevels(scene);
     const showLevelsColumn = isV14Plus() && sceneLevels.length > 1;
     const sceneLevelIds = new Set(sceneLevels.map((level) => String(level?.id ?? "").trim()).filter(Boolean));
     const levelLabelMap = new Map(
@@ -235,7 +186,9 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
         .filter(([levelId]) => levelId.length),
     );
 
-    const rows = getOrderedEnabledEffectRows(scene).map((row, index, list) => {
+    const sourceRows = getOrderedEnabledEffectRows(scene);
+    this._sourceRows = new Map(sourceRows.map((row) => [row.uid, row]));
+    const rows = sourceRows.map((row, index, list) => {
       const levelInfo = showLevelsColumn
         ? describeRowLevels(row, scene, levelLabelMap, sceneLevelIds)
         : {
@@ -248,6 +201,7 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
 
       return {
         ...row,
+        isOperator: row.kind === "weather" || row.kind === "suppression",
         index,
         position: index + 1,
         canMoveUp: index > 0,
@@ -262,20 +216,79 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
     });
 
     return {
+      sceneId: scene?.id,
       rows,
       hasRows: rows.length > 0,
       showLevelsColumn,
     };
   }
 
+  /** Carry an active order edit across a redraw of the same scene. */
+  _preSyncPartState(partId, newElement, priorElement, state) {
+    super._preSyncPartState(partId, newElement, priorElement, state);
+    const input = priorElement.querySelector(".fxmaster-layers-order:focus");
+    if (!input || input.value === input.defaultValue) return;
+    if (newElement.dataset.sceneId === priorElement.dataset.sceneId) {
+      const replacement = newElement.querySelector(state.focus);
+      if (replacement) replacement.value = input.value;
+    }
+    input.value = input.defaultValue;
+  }
+
   /**
-   * Restore the last saved dialog position.
+   * Bind row interactions and restore the last saved dialog position.
    *
    * @param {...any} args
    * @returns {Promise<void>}
    */
   async _onRender(...args) {
     await super._onRender(...args);
+    this._rowEvents?.abort();
+    this._rowEvents = new AbortController();
+    this._sourceHighlight ??= new LayerSourceHighlight();
+    this._sourceHighlight.hide();
+    const events = { signal: this._rowEvents.signal };
+    const list = this.element?.querySelector(".fxmaster-management-rows");
+    if (!list) return;
+    list.addEventListener(
+      "focusout",
+      (event) => {
+        const input = event.target;
+        if (!input.matches(".fxmaster-layers-order") || input.value === input.defaultValue) return;
+        const position = input.valueAsNumber;
+        input.value = input.defaultValue;
+        if (Number.isSafeInteger(position)) {
+          void this.#moveLayer(input.closest(".fxmaster-layers-row").dataset.uid, { position });
+        }
+      },
+      events,
+    );
+    list.addEventListener(
+      "keydown",
+      (event) => {
+        const target = event.target;
+        if (target.matches(".fxmaster-layers-row") && ["Enter", " "].includes(event.key)) {
+          return FxLayersManagement.selectLayerSource.call(this, event, target);
+        }
+        if (!target.matches(".fxmaster-layers-order") || !["Enter", "Escape"].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === "Escape") target.value = target.defaultValue;
+        target.closest(".fxmaster-layers-row").focus({ preventScroll: true });
+      },
+      events,
+    );
+    for (const rowElement of list.querySelectorAll(".fxmaster-layers-row")) {
+      rowElement.addEventListener(
+        "pointerenter",
+        () => {
+          const row = this._sourceRows?.get(rowElement.dataset.uid);
+          if (row) this._sourceHighlight.show(row);
+        },
+        events,
+      );
+      rowElement.addEventListener("pointerleave", () => this._sourceHighlight.hide(), events);
+    }
 
     const pos = this._fxmIsDetachedHost() ? null : game.user.getFlag(packageId, "dialog-position-effectlayers");
     if (!pos) return;
@@ -303,7 +316,10 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
    * @returns {void}
    */
   async _onClose(...args) {
-    super._onClose(...args);
+    this._rowEvents?.abort();
+    this._sourceHighlight?.destroy();
+    this._sourceHighlight = null;
+    await super._onClose(...args);
     this._storeCurrentPosition();
     try {
       if (FxLayersManagement.instance === this) FxLayersManagement.#instance = undefined;
@@ -313,16 +329,73 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
   }
 
   /**
-   * Move the selected row one position earlier in the stored stack.
+   * Select the authored canvas source for a stack row.
    *
    * @param {PointerEvent} event
-   * @param {HTMLElement} button
+   * @param {HTMLElement} element
    * @returns {Promise<void>}
    */
+  static async selectLayerSource(event, element) {
+    if (event.target.closest(".fxmaster-layers-order")) return;
+    event?.preventDefault?.();
+    const rowElement = element?.closest?.(".fxmaster-layers-row") ?? element;
+    const row = this._sourceRows?.get(rowElement?.dataset?.uid);
+    if (!row) return;
+    const source = resolveLayerRowSource(row);
+    const object = source?.object;
+    if (object && !object.destroyed) {
+      await object.layer?.activate?.();
+      object.control?.({ releaseOthers: true });
+    }
+    this._sourceHighlight?.show(row);
+  }
+
+  /**
+   * Serialize order edits against the scene displayed in the window.
+   * @param {(scene: Scene) => Promise<void>|undefined} update
+   * @returns {Promise<void>|undefined}
+   */
+  #updateOrder(update) {
+    const scene = canvas.scene;
+    if (!scene || scene.id !== this.element?.querySelector(".fxmaster-layers-container")?.dataset.sceneId) return;
+    return FxLayersManagement.#orderWrites.add(async () => {
+      if (canvas.scene !== scene) return;
+      try {
+        const write = update(scene);
+        if (!write) return;
+        await write;
+        if (this.rendered && canvas.scene === scene) await this.render(false);
+      } catch (err) {
+        ui.notifications.error(err.message);
+      }
+    });
+  }
+
+  /**
+   * Move a row to a one-based position or shift it by a relative offset.
+   * @param {string} uid
+   * @param {{position?: number, delta?: number}} move
+   * @returns {Promise<void>|undefined}
+   */
+  #moveLayer(uid, { position, delta }) {
+    return this.#updateOrder((scene) => {
+      const order = getNormalizedEffectStackOrder(scene);
+      const index = order.indexOf(uid);
+      if (index < 0) return;
+      const target = position === undefined ? index + delta : position - 1;
+      const nextIndex = Math.max(0, Math.min(order.length - 1, target));
+      if (nextIndex === index) return;
+      order.splice(index, 1);
+      order.splice(nextIndex, 0, uid);
+      return setStoredEffectStack(order, scene);
+    });
+  }
+
+  /** Move the selected row one position earlier in the stored stack. */
   static async moveLayerUp(event, button) {
     event?.preventDefault?.();
     event?.stopPropagation?.();
-    await moveStoredLayer(this, button?.dataset?.uid, -1);
+    await this.#moveLayer(button.dataset.uid, { delta: -1 });
   }
 
   /**
@@ -335,7 +408,7 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
   static async moveLayerDown(event, button) {
     event?.preventDefault?.();
     event?.stopPropagation?.();
-    await moveStoredLayer(this, button?.dataset?.uid, 1);
+    await this.#moveLayer(button.dataset.uid, { delta: 1 });
   }
 
   /**
@@ -344,11 +417,6 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
    * @returns {Promise<void>}
    */
   static async resetLayerOrder() {
-    await clearStoredEffectStack(canvas.scene);
-    try {
-      this.render(false);
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
+    await this.#updateOrder(clearStoredEffectStack);
   }
 }

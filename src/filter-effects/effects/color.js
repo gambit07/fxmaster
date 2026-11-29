@@ -1,4 +1,5 @@
-import { FXMasterFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
+import { FXMasterProgramFilter } from "../effect-program.js";
+import { FXMasterSceneFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
 import fragment from "../shaders/color.frag";
 import { MAX_EDGES } from "../../constants.js";
 import { _belowTilesEnabled, _belowTokensEnabled, clampMin, clampNonNeg, asFloat3 } from "../../utils.js";
@@ -54,7 +55,7 @@ function normalizeColorBlendMode(value) {
  * - Saturation/contrast/brightness/gamma and optional tint override.
  * - Below Tokens (via managers): when options.belowTokens=true the managers feed a token-cutout mask so the filter does not affect tokens.
  */
-export class ColorFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
+export class ColorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgramFilter) {
   /**
    * Construct a ColorFilter, wiring mask and fade uniforms and default params.
    * @param {object} [options={}] - Initial filter options.
@@ -248,39 +249,6 @@ export class ColorFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
   }
 
   /**
-   * Resolve tint color and enabled-flag from options. Accepts { value, apply } objects or raw hex strings.
-   * @param {object} [options={}] - Options payload.
-   * @returns {{rgb:Float32Array|null,hasRGB:boolean,enabled:boolean|undefined}}
-   * @private
-   */
-  _resolveTintFromOptions(options = {}) {
-    let rgb = null,
-      hasRGB = false,
-      enabled;
-    const pickApply = (obj) => (obj && typeof obj.apply === "boolean" ? obj.apply : undefined);
-
-    if (options.color && typeof options.color === "object" && "value" in options.color) {
-      const parsed = this.parseColorOption(options.color, { defaultHex: "#ffffff" });
-      if (parsed) {
-        rgb = parsed;
-        hasRGB = true;
-      }
-      enabled = pickApply(options.color);
-    }
-    if (!hasRGB) {
-      const flat = typeof options.color === "string" ? options.color : undefined;
-      if (flat) {
-        const parsed = this.parseColorOption(flat, { defaultHex: "#ffffff" });
-        if (parsed) {
-          rgb = parsed;
-          hasRGB = true;
-        }
-      }
-    }
-    return { rgb, hasRGB, enabled };
-  }
-
-  /**
    * Apply resolved tint payload to uniforms.
    * @param {{rgb:Float32Array|null,hasRGB:boolean,enabled:boolean|undefined}} payload
    * @private
@@ -366,21 +334,5 @@ export class ColorFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
    */
   stop({ durationMs = 3000, skipFading } = {}) {
     return this.stopWithUniformFade({ uniformKey: "strength", durationMs, skipFading });
-  }
-
-  /**
-   * Run the filter with FXMaster's apply lock and scene-rect area.
-   * @param {PIXI.FilterSystem} filterSystem - Filter system.
-   * @param {PIXI.RenderTexture} input - Input texture.
-   * @param {PIXI.RenderTexture} output - Output texture.
-   * @param {PIXI.CLEAR_MODES|boolean} clear - Clear flag.
-   * @param {object} currentState - Filter state.
-   * @returns {void}
-   */
-  apply(filterSystem, input, output, clear, currentState) {
-    return this.applyWithLock(filterSystem, input, output, clear, currentState, {
-      area: "sceneRect",
-      setDeviceToCss: false,
-    });
   }
 }

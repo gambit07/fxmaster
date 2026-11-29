@@ -1,3 +1,4 @@
+import { userCanUpdateToken } from "../utils/token-helpers.js";
 /**
  * ParticleEffectsLayer
  * --------------------
@@ -64,6 +65,7 @@ import {
 import { BaseEffectsLayer } from "../common/base-effects-layer.js";
 import { logger } from "../logger.js";
 import { renderTextureMatches, renderTextureIsUsable } from "../utils/render-textures.js";
+import { renderTexturePass } from "../utils/render-texture-pass.js";
 import { RegionMaskSprite } from "../utils/region-mask-sprite.js";
 import { hasOwn, isPlainObject } from "../utils/object.js";
 import {
@@ -73,6 +75,7 @@ import {
   normalizeBehaviorDocs,
 } from "../common/effect-stack.js";
 import { SceneMaskManager } from "../common/base-effects-scene-manager.js";
+import { SceneParticleMaskSchedule } from "./scene-particle-mask-schedule.js";
 import { fxmForEachEmitterParticle } from "./effect.js";
 import { installRegionBoundaryAvoidance } from "./mixins/region-boundary-avoidance.js";
 import { createParticleBackgroundSurface } from "./backgrounds/background-surface-factory.js";
@@ -277,34 +280,10 @@ function hashParticleTrailString32(value) {
   return hash >>> 0;
 }
 
-function particleTrailUserCanUpdateToken(user, tokenDocument) {
-  if (!user || !tokenDocument) return false;
-  try {
-    const result = tokenDocument.canUserModify?.(user, "update");
-    if (typeof result === "boolean") return result;
-  } catch (_err) {}
-
-  try {
-    const owner = globalThis.CONST?.DOCUMENT_OWNERSHIP_LEVELS?.OWNER ?? 3;
-    return !!tokenDocument.testUserPermission?.(user, owner);
-  } catch (_err) {
-    return !!user.isGM;
-  }
-}
-
 function particleTrailPoint(value) {
   const x = Number(value?.x);
   const y = Number(value?.y);
   return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
-}
-
-/**
- * Return whether native weather occlusion filters can be used for stack-pass particle rendering.
- *
- * @returns {boolean}
- */
-function canUseNativeWeatherOcclusionStackPass() {
-  return Number(globalThis.game?.release?.generation ?? 0) >= 14;
 }
 
 /**
@@ -854,6 +833,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
     this.regionEffects = new Map();
     this.stackEntries = new Map();
     this._stackRoots = new Map();
+    this._particleMaskSchedule = new SceneParticleMaskSchedule(this);
     this._transientStackRows = new Map();
     this._lastKnownOrder = new Map();
     this._regionMaskRTs = new Map();
@@ -897,7 +877,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
     this._lastBelowObjectCoverageMatrix = null;
     this._lastBelowTokenCoverageSignature = null;
     this._lastBelowTileCoverageSignature = null;
-    this._lastRegionCoverageSignature = null;
+    this._lastSharedCoverageSignature = null;
 
     this._coalescedSceneSuppressionRefresh = null;
     this._lastSceneDarknessSignature = "";
@@ -1579,7 +1559,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
   _particleTrailFallbackAuthorityUserId(token, participants = null) {
     const sceneId = String(canvas?.scene?.id ?? "");
     const users = Array.isArray(participants) ? participants : getParticleBackgroundQueryParticipants(sceneId);
-    const permitted = users.filter((user) => particleTrailUserCanUpdateToken(user, token?.document));
+    const permitted = users.filter((user) => userCanUpdateToken(user, token?.document));
     permitted.sort((a, b) => {
       const gmOrder = Number(!!b?.isActiveGM) - Number(!!a?.isActiveGM);
       return gmOrder || String(a?.id ?? "").localeCompare(String(b?.id ?? ""));
@@ -1613,7 +1593,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
     const participants = getParticleBackgroundQueryParticipants(sceneId);
     if (participants.length <= 1) return true;
 
-    const permitted = participants.filter((user) => particleTrailUserCanUpdateToken(user, token?.document));
+    const permitted = participants.filter((user) => userCanUpdateToken(user, token?.document));
     if (!permitted.length) return true;
 
     const movingUsers = permitted.filter((user) => this._particleTrailUserMovesToken(user, token));
@@ -1959,7 +1939,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
 
       const token = canvas?.tokens?.get?.(tokenId) ?? null;
       const snapshot = this._particleTrailTokenSnapshot(token);
-      if (!snapshot || !particleTrailUserCanUpdateToken(sender, token?.document)) continue;
+      if (!snapshot || !userCanUpdateToken(sender, token?.document)) continue;
 
       const from = particleTrailPoint(raw?.from);
       const to = particleTrailPoint(raw?.to);
@@ -2368,6 +2348,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
    */
   _setSceneParticleSourceSuppressed(slot, suppressed) {
     if (!slot || slot.destroyed) return;
+    if (!suppressed) this._particleMaskSchedule.flush();
 
     try {
       slot.__fxmCompositorSourceSuppressed = !!suppressed;
@@ -2735,20 +2716,15 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
    *
    * @param {string} uid
    * @param {PIXI.RenderTexture} renderTexture
-   * @param {{ clear?: boolean, respectBelowTilesMask?: boolean, respectNativeOcclusion?: boolean, respectWeatherReveal?: boolean, maskTextureOverride?: PIXI.Texture|PIXI.RenderTexture|false|null }} [options]
+   * @param {{ clear?: boolean, respectBelowTilesMask?: boolean, maskTextureOverride?: PIXI.Texture|PIXI.RenderTexture|false|null }} [options]
    * @returns {boolean}
    */
   renderStackParticle(
     uid,
     renderTexture,
-    {
-      clear = false,
-      respectBelowTilesMask = true,
-      respectNativeOcclusion = true,
-      respectWeatherReveal = true,
-      maskTextureOverride = null,
-    } = {},
+    { clear = false, respectBelowTilesMask = true, maskTextureOverride = null } = {},
   ) {
+    this._particleMaskSchedule.flush();
     const entry = this.stackEntries.get(uid);
     const renderer = canvas?.app?.renderer;
     if (!entry || !renderer || !renderTexture) return false;
@@ -2804,24 +2780,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
     const rootOcclusionFilter =
       root === this._belowContainer ? this._belowOccl : root === this._aboveContent ? this._aboveOccl : null;
     const priorRootOcclusionEnabled = rootOcclusionFilter ? !!rootOcclusionFilter.enabled : null;
-    const canUseNativeWeatherOcclusion = canUseNativeWeatherOcclusionStackPass();
-    const needsSceneWeatherTileCheck =
-      canUseNativeWeatherOcclusion &&
-      !entry?.regionId &&
-      !!respectNativeOcclusion &&
-      !entry?.belowForeground &&
-      !entry?.belowTiles;
-    const sceneHasWeatherOcclusionTiles = needsSceneWeatherTileCheck ? this._sceneHasWeatherOcclusionTiles() : false;
-
-    /**
-     * Plain scene particles can render directly from their dedicated scene slot when no native weather-occluding roof surfaces are involved. In V13 that direct slot path can leak its local scene clip, so only V14+ keeps the optimization.
-     */
-    const wantsNativeWeatherOcclusion =
-      canUseNativeWeatherOcclusion &&
-      !!respectNativeOcclusion &&
-      (entry?.regionId
-        ? !entry?.belowTiles || !!entry?.belowForeground
-        : !!entry?.belowForeground || (!entry?.belowTiles && sceneHasWeatherOcclusionTiles));
+    /** Render plain scene particles from the dedicated slot while the compositor applies ordered tile restrictions. V13 retains the containing group to avoid exposing the local scene clip. */
     const hasMaskTextureOverride =
       !!maskTextureOverride && maskTextureOverride !== PIXI.Texture.EMPTY && !maskTextureOverride.destroyed;
     const useDirectSceneSlotRender =
@@ -2830,8 +2789,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
       !entry?.regionId &&
       !entry?.belowTokens &&
       !entry?.belowTiles &&
-      !entry?.belowForeground &&
-      !wantsNativeWeatherOcclusion;
+      !entry?.belowForeground;
 
     let hasNativeCanvasLevel = false;
     try {
@@ -2853,7 +2811,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
 
     if (rootOcclusionFilter) {
       try {
-        rootOcclusionFilter.enabled = wantsNativeWeatherOcclusion;
+        rootOcclusionFilter.enabled = false;
         rootOcclusionFilter.elevation = resolveParticleOcclusionElevation(entry, this.#elevation);
       } catch (err) {
         logger.debug("FXMaster:", err);
@@ -2905,10 +2863,10 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
 
     const revealFilter = root === this._aboveContent ? this._aboveWeatherRevealFilter : null;
     const priorRevealEnabled = revealFilter?.enabled;
-    if (revealFilter && !respectWeatherReveal) revealFilter.enabled = false;
+    if (revealFilter) revealFilter.enabled = false;
 
     try {
-      renderer.render(renderSubject, {
+      renderTexturePass(renderer, renderSubject, {
         renderTexture,
         clear,
         ...(renderWithLiveWorldTransform ? {} : { transform: parentTransform }),
@@ -2916,7 +2874,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
       });
       return true;
     } finally {
-      if (revealFilter && !respectWeatherReveal) revealFilter.enabled = priorRevealEnabled;
+      if (revealFilter) revealFilter.enabled = priorRevealEnabled;
       if (rootOcclusionFilter) {
         try {
           rootOcclusionFilter.enabled = !!priorRootOcclusionEnabled;
@@ -3004,6 +2962,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
   }
 
   async _tearDown() {
+    this._particleMaskSchedule.discard();
     this._pendingRegionDraws?.clear();
     if (this.requestRegionMaskRefreshAll?.cancel) this.requestRegionMaskRefreshAll.cancel();
     if (this.requestRegionMaskRefresh?.cancel) this.requestRegionMaskRefresh.cancel();
@@ -3086,7 +3045,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
     this._lastBelowObjectCoverageMatrix = null;
     this._lastBelowTokenCoverageSignature = null;
     this._lastBelowTileCoverageSignature = null;
-    this._lastRegionCoverageSignature = null;
+    this._lastSharedCoverageSignature = null;
     this._lastSceneMaskMatrix = null;
     this._lastSceneMaskViewKey = null;
     this._currentCameraMatrix = null;
@@ -3271,21 +3230,29 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
       this._lastBelowObjectCoverageMatrix = null;
       this._lastBelowTokenCoverageSignature = null;
       this._lastBelowTileCoverageSignature = null;
-      this._lastRegionCoverageSignature = null;
+      this._lastSharedCoverageSignature = null;
       return;
     }
 
-    if (this.regionEffects.size) {
-      const coverage = SceneMaskManager.instance.refreshTokensSync();
+    const manager = SceneMaskManager.instance;
+    if (
+      this.regionEffects.size ||
+      manager.hasPreparedCoverageRefresh() ||
+      (anyBelowTokens && manager.canDeferAnimatedTokenCoverageRefresh())
+    ) {
+      const coverage = manager.refreshTokensSync();
       const signature = coverage?.key ? `${coverage.key}|${coverage.revision}` : null;
-      if (!signature || signature !== this._lastRegionCoverageSignature) this._tokensDirty = true;
-      this._lastRegionCoverageSignature = signature;
+      if (!signature || signature !== this._lastSharedCoverageSignature) this._tokensDirty = true;
+      this._lastSharedCoverageSignature = signature;
+      this._lastBelowObjectCoverageMatrix = null;
+      this._lastBelowTileCoverageSignature = null;
+      this._lastBelowTokenCoverageSignature = null;
       return;
     }
-    this._lastRegionCoverageSignature = null;
+    this._lastSharedCoverageSignature = null;
 
     const M = anyBelowTiles ? rawStageMatrix() : this._currentCameraMatrix ?? snappedStageMatrix();
-    const worldAtlasCoverage = SceneMaskManager.instance.usesWorldAtlasCoverage?.() === true;
+    const worldAtlasCoverage = manager.usesWorldAtlasCoverage();
     const cameraMoved =
       !worldAtlasCoverage &&
       (!this._lastBelowObjectCoverageMatrix || cameraMatrixChanged(M, this._lastBelowObjectCoverageMatrix));
@@ -3307,7 +3274,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
     if (!cameraMoved && !tokenMotionChanged && !tileCoverageChanged) return;
 
     try {
-      SceneMaskManager.instance.refreshTokensSync?.({
+      manager.refreshTokensSync({
         coverageSignatures: {
           tokens: anyBelowTokens ? this._lastBelowTokenCoverageSignature : null,
           tiles: this._lastBelowTileCoverageSignature,
@@ -3808,6 +3775,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
       ? getCanvasLiveLevelSurfaceState(canvas?.scene ?? null, {
           presynced: true,
           includeTransientFades: false,
+          cameraInvalidates: true,
         })
       : null;
     const overlaySignature = overlayState?.key ?? "";
@@ -5599,6 +5567,27 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
     });
   }
 
+  /** Refresh scene suppression, shared coverage and their live particle mask sprites. */
+  _refreshParticleCameraMasks() {
+    try {
+      this.#updateSceneParticlesSuppressionForCamera();
+    } catch (err) {
+      logger.debug("FXMaster:", err);
+    }
+
+    try {
+      this._refreshBelowObjectCoverageForCamera();
+    } catch (err) {
+      logger.debug("FXMaster:", err);
+    }
+
+    try {
+      this._sanitizeSceneMasks();
+    } catch (err) {
+      logger.debug("FXMaster:", err);
+    }
+  }
+
   /** Update particle runtimes, region geometry, and cutout masks. */
   _animateEffects() {
     super._animate();
@@ -5641,23 +5630,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
       logger.debug("FXMaster:", err);
     }
 
-    try {
-      this.#updateSceneParticlesSuppressionForCamera();
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-
-    try {
-      this._refreshBelowObjectCoverageForCamera();
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-
-    try {
-      this._sanitizeSceneMasks();
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
+    if (!this._particleMaskSchedule.queue()) this._refreshParticleCameraMasks();
 
     if (this.regionEffects.size === 0) return;
 
@@ -5725,61 +5698,13 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
     }
   }
 
+  /** Disable live depth gates while ordered tile rows provide stack restrictions. */
   _updateOcclusionGates() {
-    const hasChildrenExceptMask = (container, maskSprite) => {
-      if (!container || container.destroyed) return false;
-      const kids = container.children ?? [];
-      if (!kids.length) return false;
-      if (kids.length === 1 && maskSprite && kids[0] === maskSprite) return false;
-      if (maskSprite && kids.length > 0) {
-        return kids.some((c) => c !== maskSprite);
-      }
-      return kids.length > 0;
-    };
-
-    const hasBelowScene =
-      hasChildrenExceptMask(this._sceneBelowBase, this._sceneBelowBaseMask) ||
-      hasChildrenExceptMask(this._sceneBelowCutout, this._sceneBelowCutoutMask);
-
-    const hasAboveScene =
-      hasChildrenExceptMask(this._sceneAboveBase, this._sceneAboveBaseMask) ||
-      hasChildrenExceptMask(this._sceneAboveCutout, this._sceneAboveCutoutMask);
-
-    if (this.occlusionFilter) {
-      this.occlusionFilter.enabled = false;
-      this.occlusionFilter.elevation = this.#elevation;
+    for (const filter of [this.occlusionFilter, this._belowOccl, this._aboveOccl]) {
+      if (!filter) continue;
+      filter.enabled = false;
+      filter.elevation = this.#elevation;
     }
-
-    const canUseNativeWeatherOcclusion = canUseNativeWeatherOcclusionStackPass();
-    const hasRadialWeatherTiles =
-      canUseNativeWeatherOcclusion &&
-      hasActiveRadialRestrictWeatherTilesForMask("particles", { includeOffscreen: true });
-    if (hasRadialWeatherTiles) {
-      this._weatherOcclusionTilePresence = null;
-      syncActiveRadialRestrictWeatherTileMasksForCamera("particles", { includeOffscreen: true });
-    }
-    const hasWeatherOcclusionTiles = canUseNativeWeatherOcclusion ? this._sceneHasWeatherOcclusionTiles() : false;
-
-    if (this._belowOccl) {
-      this._belowOccl.enabled =
-        hasWeatherOcclusionTiles && (!!hasBelowScene || this._hasRegionFXInRoot(this._belowContainer));
-      this._belowOccl.elevation = this.#elevation;
-    }
-    if (this._aboveOccl) {
-      this._aboveOccl.enabled =
-        hasWeatherOcclusionTiles && (!!hasAboveScene || this._hasRegionFXInRoot(this._aboveContent));
-      this._aboveOccl.elevation = this.#elevation;
-    }
-  }
-
-  _hasRegionFXInRoot(root) {
-    if (!root) return false;
-    for (const entries of this.regionEffects.values()) {
-      for (const e of entries) {
-        if (e?.container?.parent === root) return true;
-      }
-    }
-    return false;
   }
 
   /**
@@ -5934,6 +5859,16 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
 
   _onCameraChange() {
     if (!canvas?.scene) return;
+    if (
+      !this.particleEffects.size &&
+      !this.regionEffects.size &&
+      !this._dyingSceneEffects.size &&
+      !this.stackEntries.size &&
+      !this._transientStackRows.size
+    ) {
+      this._weatherOcclusionTilePresence = null;
+      return;
+    }
 
     const M = this._currentCameraMatrix ?? snappedStageMatrix();
 

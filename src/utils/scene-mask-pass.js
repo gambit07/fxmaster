@@ -1,3 +1,4 @@
+import { renderTexturePass } from "./render-texture-pass.js";
 import { logger } from "../logger.js";
 
 /** Draw prepared scene-mask textures with their existing fragment shader. */
@@ -134,7 +135,7 @@ export class SceneMaskPass {
       u.textureDimensions[0] = target.width;
       u.textureDimensions[1] = target.height;
       for (const name of this.uniformNames) u[name] = uniforms[name];
-      renderer.render(mesh, { renderTexture: target, clear: false, skipUpdateTransform: false });
+      renderTexturePass(renderer, mesh, { renderTexture: target, clear: false, skipUpdateTransform: false });
 
       return true;
     } catch (err) {

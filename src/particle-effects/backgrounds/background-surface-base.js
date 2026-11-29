@@ -1,6 +1,8 @@
+import { FXMasterProgramFilter } from "../../filter-effects/effect-program.js";
+import { clamp, resolveDimensions, backgroundResetSignature, BackgroundProgressClock } from "./background-runtime.js";
+export { clamp } from "./background-runtime.js";
+export { resolveDimensions } from "./background-runtime.js";
 import {
-  PARTICLE_BACKGROUND_STATE_PROFILE,
-  normalizeParticleBackgroundTimestamp,
   particleBackgroundDurationSeconds,
   particleBackgroundMode,
   particleBackgroundMonotonicNow,
@@ -8,7 +10,6 @@ import {
   unwrapParticleBackgroundOption,
 } from "./background-state.js";
 import { logger } from "../../logger.js";
-import { snappedStageMatrix } from "../../utils/viewport.js";
 
 const VERTEX_SHADER = `
 #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -19,18 +20,18 @@ precision mediump float;
 attribute vec2 aVertexPosition;
 uniform mat3 projectionMatrix;
 uniform vec4 outputFrame;
+uniform vec4 inputSize;
+uniform mat3 uSurfaceFromFilter;
+uniform vec4 uSurfaceBounds;
 varying vec2 vCssCoord;
 void main() {
   vec2 position = aVertexPosition * max(outputFrame.zw, vec2(0.0)) + outputFrame.xy;
-  vCssCoord = position;
+  vec2 filterUV = aVertexPosition * (outputFrame.zw * inputSize.zw);
+  vec2 surfaceUV = (uSurfaceFromFilter * vec3(filterUV, 1.0)).xy;
+  vCssCoord = uSurfaceBounds.xy + surfaceUV * uSurfaceBounds.zw;
   gl_Position = vec4((projectionMatrix * vec3(position, 1.0)).xy, 0.0, 1.0);
 }
 `;
-
-export function clamp(value, min, max, fallback = min) {
-  const n = Number(value);
-  return Math.max(min, Math.min(max, Number.isFinite(n) ? n : fallback));
-}
 
 function parseHexColor(value, fallback = [0.93, 0.96, 1.0]) {
   let hex = typeof value === "string" ? value.trim() : "";
@@ -79,71 +80,15 @@ function resolveWindVector(options) {
   return new Float32Array([Math.cos(radians), -Math.sin(radians)]);
 }
 
-const CSS_TO_WORLD_IDENTITY = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 const EMPTY_TRAIL_BOUNDS = new Float32Array([0, 0, 1, 1]);
 const EMPTY_TRAIL_TEXEL = new Float32Array([1, 1]);
-
-/**
- * Keep a column-major inverse stage matrix in a reusable uniform array.
- *
- * @param {Float32Array|null|undefined} target
- * @returns {Float32Array}
- */
-function writeMatrixUniform(out, matrix) {
-  out[0] = Number(matrix?.a ?? 1) || 0;
-  out[1] = Number(matrix?.b ?? 0) || 0;
-  out[2] = 0;
-  out[3] = Number(matrix?.c ?? 0) || 0;
-  out[4] = Number(matrix?.d ?? 1) || 0;
-  out[5] = 0;
-  out[6] = Number(matrix?.tx ?? 0) || 0;
-  out[7] = Number(matrix?.ty ?? 0) || 0;
-  out[8] = 1;
-  return out;
-}
-
-function updateCssToWorldMatrix(target, context = null) {
-  const out = target instanceof Float32Array && target.length >= 9 ? target : new Float32Array(9);
-
-  try {
-    const scoped = context?.cssToWorld ?? null;
-    if (scoped instanceof Float32Array && scoped.length >= 9) {
-      out.set(scoped.subarray(0, 9));
-      return out;
-    }
-    if (scoped) return writeMatrixUniform(out, scoped);
-
-    const stage = globalThis.canvas?.stage ?? null;
-    if (!stage) {
-      out.set(CSS_TO_WORLD_IDENTITY);
-      return out;
-    }
-
-    return writeMatrixUniform(out, snappedStageMatrix(stage).clone().invert());
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-    out.set(CSS_TO_WORLD_IDENTITY);
-    return out;
-  }
-}
-
-export function resolveDimensions(source) {
-  const dimensions = source?.dimensions ?? source ?? canvas?.dimensions ?? {};
-  const rect = dimensions.sceneRect ?? dimensions.rect ?? {};
-  const x = Number(rect.x ?? dimensions.sceneX ?? 0) || 0;
-  const y = Number(rect.y ?? dimensions.sceneY ?? 0) || 0;
-  const width = Math.max(1, Number(rect.width ?? rect.w ?? dimensions.sceneWidth ?? dimensions.width ?? 1) || 1);
-  const height = Math.max(1, Number(rect.height ?? rect.h ?? dimensions.sceneHeight ?? dimensions.height ?? 1) || 1);
-  const gridSize = Math.max(1, Number(dimensions.size ?? canvas?.dimensions?.size ?? 100) || 100);
-  return { x, y, width, height, gridSize };
-}
 
 function resolveFilterResolution(renderer) {
   const resolution = Number(renderer?.resolution ?? globalThis.canvas?.app?.renderer?.resolution ?? 1);
   return clamp(resolution, 1, 2, 1);
 }
 
-export class ParticleAccumulationBackgroundSurface {
+export class ParticleAccumulationBackgroundSurface extends BackgroundProgressClock {
   /** @returns {string} */
   static get vertexShader() {
     return VERTEX_SHADER;
@@ -200,6 +145,7 @@ void main() {
     trailStore = null,
     owner = null,
   } = {}) {
+    super();
     this.type = String(this.constructor.surfaceType ?? "snow");
     this.uid = uid;
     this.owner = owner ?? null;
@@ -215,7 +161,7 @@ void main() {
     this.trailStrength = 0.82;
     this.trailRefillDurationSeconds = 180;
 
-    this.filter = new PIXI.Filter(
+    this.filter = new FXMasterProgramFilter(
       this.constructor.vertexShader,
       this.constructor.fragmentShaderForOptions?.(options) ?? this.constructor.fragmentShader,
       {
@@ -256,7 +202,6 @@ void main() {
         uRainSheetBasisBlend: 1,
         uRainSheetTravel: new Float32Array([0, 0]),
         uRainSheetPreviousTravel: new Float32Array([0, 0]),
-        uCssToWorld: new Float32Array(CSS_TO_WORLD_IDENTITY),
         uColor: new Float32Array([0.93, 0.96, 1.0]),
         uTrailTexture: PIXI.Texture.EMPTY,
         uTrailAgeTexture: PIXI.Texture.EMPTY,
@@ -269,6 +214,15 @@ void main() {
         uTrailTexel: new Float32Array(EMPTY_TRAIL_TEXEL),
       },
     );
+    const surface = this;
+    const surfaceMatrix = new PIXI.Matrix();
+    this.filter.uniforms.uSurfaceFromFilter = surfaceMatrix;
+    this.filter.uniforms.uSurfaceBounds = new Float32Array([0, 0, 1, 1]);
+    this.filter.apply = function applyBackgroundSurface(filterManager, input, output, clear) {
+      filterManager.calculateSpriteMatrix(surfaceMatrix, surface.displayObject);
+      FXMasterProgramFilter.selectProgram(this, filterManager.renderer);
+      return filterManager.applyFilter(this, input, output, clear);
+    };
     this.filter.padding = 0;
     this.filter.autoFit = true;
     this.filter.resolution = resolveFilterResolution(renderer);
@@ -365,7 +319,10 @@ void main() {
     }
 
     const uniforms = this.filter?.uniforms;
-    if (uniforms) uniforms.uGridSize = bounds.gridSize;
+    if (uniforms) {
+      uniforms.uGridSize = bounds.gridSize;
+      uniforms.uSurfaceBounds.set([bounds.x, bounds.y, bounds.width, bounds.height]);
+    }
 
     try {
       this.trailStore?.setBounds?.(bounds);
@@ -376,19 +333,7 @@ void main() {
   }
 
   _trailResetSignature() {
-    const background = this.state?.background ?? {};
-    const movement = this.state?.backgroundMovement ?? {};
-    return [
-      this.uid,
-      this.mode,
-      background.profile ?? 0,
-      background.revision ?? 0,
-      background.startedAt ?? "",
-      background.patternSeed ?? "",
-      movement.profile ?? 0,
-      movement.revision ?? 0,
-      movement.startedAt ?? "",
-    ].join(":");
+    return backgroundResetSignature.call(this);
   }
 
   _configureTrailStore() {
@@ -489,69 +434,6 @@ void main() {
   }
 
   /**
-   * Resolve the stored start time. Timing profiles from earlier builds are intentionally restarted locally once so a previously accelerated surface does not remain complete after upgrading.
-   *
-   * @param {number} now
-   * @returns {number}
-   */
-  _resolveStartedAt(now) {
-    const profile = Number(this.state?.background?.profile);
-    const storedStartedAt =
-      profile === PARTICLE_BACKGROUND_STATE_PROFILE
-        ? normalizeParticleBackgroundTimestamp(this.state?.background?.startedAt, now)
-        : null;
-
-    if (storedStartedAt !== null) {
-      this._localStartedAtEpoch = null;
-      return storedStartedAt;
-    }
-
-    this._localStartedAtEpoch ??= now;
-    return this._localStartedAtEpoch;
-  }
-
-  /**
-   * Seed the runtime timer from persistent epoch state, then advance it using a monotonic millisecond clock. This prevents server clock units or wall-clock corrections from changing the configured duration.
-   *
-   * @param {number} now
-   * @param {number} tick
-   */
-  _syncProgressClock(now, tick) {
-    const nowMs = normalizeParticleBackgroundTimestamp(now, Date.now()) ?? particleBackgroundNow();
-    const monotonicTick = Number.isFinite(Number(tick)) ? Number(tick) : particleBackgroundMonotonicNow();
-
-    if (this.mode !== "accumulate") {
-      this._progressClockSignature = "full";
-      this._progressBase = 1;
-      this._progressBaseTick = monotonicTick;
-      return;
-    }
-
-    const startedAt = this._resolveStartedAt(nowMs);
-    const revision = Number(this.state?.background?.revision) || 0;
-    const profile = Number(this.state?.background?.profile) || 0;
-    const signature = `${startedAt}:${this.durationSeconds}:${revision}:${profile}`;
-    if (signature === this._progressClockSignature) return;
-
-    this._progressClockSignature = signature;
-    this._progressBase = clamp((nowMs - startedAt) / (this.durationSeconds * 1000), 0, 1, 0);
-    this._progressBaseTick = monotonicTick;
-  }
-
-  /**
-   * @param {number} [now]
-   * @param {number} [tick]
-   * @returns {number}
-   */
-  progressAt(now = particleBackgroundNow(), tick = particleBackgroundMonotonicNow()) {
-    if (this.mode !== "accumulate") return 1;
-
-    this._syncProgressClock(now, tick);
-    const elapsed = Math.max(0, Number(tick) - this._progressBaseTick);
-    return clamp(this._progressBase + elapsed / (this.durationSeconds * 1000), 0, 1, 0);
-  }
-
-  /**
    * @param {{fx?:PIXI.DisplayObject|null, now?:number, tick?:number}} [config]
    */
   update({ fx = null, now = particleBackgroundNow(), tick = particleBackgroundMonotonicNow() } = {}) {
@@ -564,9 +446,6 @@ void main() {
       uniforms.uOpacity = this.opacity;
       uniforms.uRuntimeAlpha = clamp(fx?.alpha, 0, 1, 1);
       uniforms.uWind = resolveWindVector(this.options);
-      const particleContext =
-        CONFIG.fxmaster?.getParticleContext?.(this.owner ?? this.options) ?? this.options?.__fxmParticleContext ?? null;
-      uniforms.uCssToWorld = updateCssToWorldMatrix(uniforms.uCssToWorld, particleContext);
       this._syncTrailUniforms(tick);
       this._updateSurfaceUniforms?.({ now, tick, progress, uniforms, fx });
     }

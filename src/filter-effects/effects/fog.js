@@ -1,3 +1,5 @@
+import { FXMasterProgramFilter } from "../effect-program.js";
+import { tokenIsVisible, getTokenFootprint } from "../../utils/token-helpers.js";
 import fragment from "../shaders/fog.frag";
 import { MAX_EDGES } from "../../constants.js";
 import customVertex2D from "../shaders/custom-vertex-2d.vert";
@@ -82,14 +84,6 @@ function fogFilterTokenId(token) {
   return String(token?.document?.uuid ?? token?.document?.id ?? token?.id ?? token?.objectId ?? "");
 }
 
-function fogFilterTokenVisible(token) {
-  if (!token || token.destroyed) return false;
-  if (token.document?.hidden) return false;
-  if (token.visible === false) return false;
-  if (token.alpha === 0) return false;
-  return true;
-}
-
 function fogFilterTokenCenter(token) {
   const c = token?.center;
   const cx = Number(c?.x);
@@ -111,17 +105,6 @@ function fogFilterTokenCenter(token) {
   };
 }
 
-function fogFilterTokenFootprint(token) {
-  const grid = Number(globalThis.canvas?.dimensions?.size) || 100;
-  const docWidth = Number(token?.document?.width);
-  const docHeight = Number(token?.document?.height);
-  const w = Number(token?.w ?? token?.width ?? (Number.isFinite(docWidth) && docWidth > 0 ? docWidth * grid : grid));
-  const h = Number(
-    token?.h ?? token?.height ?? (Number.isFinite(docHeight) && docHeight > 0 ? docHeight * grid : grid),
-  );
-  return Math.max(grid * 0.35, Number.isFinite(w) && w > 0 ? w : grid, Number.isFinite(h) && h > 0 ? h : grid);
-}
-
 /**
  * FogFilter
  * ---------
@@ -130,7 +113,7 @@ function fogFilterTokenFootprint(token) {
  * - Analytic fades (rect/ellipse) and polygon fades (SDF/edge-based).
  * - Tint color, density, scale, and time-based motion.
  */
-export class FogFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
+export class FogFilter extends FXMasterFilterEffectMixin(FXMasterProgramFilter) {
   /**
    * Construct a FogFilter, wiring mask/fade uniforms and default params.
    * @param {object} [options={}] - Initial filter options.
@@ -398,39 +381,6 @@ export class FogFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
   }
 
   /**
-   * Resolve tint color and enabled-flag from options. Accepts { value, apply } objects or raw hex strings.
-   * @param {object} [options={}] - Options payload.
-   * @returns {{rgb:Float32Array|null,hasRGB:boolean,enabled:boolean|undefined}}
-   * @private
-   */
-  _resolveTintFromOptions(options = {}) {
-    let rgb = null,
-      hasRGB = false,
-      enabled;
-    const pickApply = (obj) => (obj && typeof obj.apply === "boolean" ? obj.apply : undefined);
-
-    if (options.color && typeof options.color === "object" && "value" in options.color) {
-      const parsed = this.parseColorOption(options.color, { defaultHex: "#ffffff" });
-      if (parsed) {
-        rgb = parsed;
-        hasRGB = true;
-      }
-      enabled = pickApply(options.color);
-    }
-    if (!hasRGB) {
-      const flat = typeof options.color === "string" ? options.color : undefined;
-      if (flat) {
-        const parsed = this.parseColorOption(flat, { defaultHex: "#ffffff" });
-        if (parsed) {
-          rgb = parsed;
-          hasRGB = true;
-        }
-      }
-    }
-    return { rgb, hasRGB, enabled };
-  }
-
-  /**
    * Apply tint uniforms when tint data is provided. Region updates that only change bounds preserve the existing tint.
    * @param {{rgb:Float32Array|null,hasRGB:boolean,enabled:boolean|undefined}} payload
    * @private
@@ -681,14 +631,14 @@ export class FogFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
     const teleportDistance = Math.max(grid, grid * FOG_FILTER_TRAIL_TELEPORT_GRID_SPACES);
 
     for (const token of tokens) {
-      if (!fogFilterTokenVisible(token)) continue;
+      if (!tokenIsVisible(token)) continue;
       const id = fogFilterTokenId(token);
       if (!id) continue;
       const center = fogFilterTokenCenter(token);
       if (!center) continue;
       seen.add(id);
 
-      const footprint = fogFilterTokenFootprint(token);
+      const footprint = getTokenFootprint(token);
       const previous = this._fogTrailPositions.get(id);
       if (!previous) {
         this._fogTrailPositions.set(id, { x: center.x, y: center.y, footprint, seenAt: now });

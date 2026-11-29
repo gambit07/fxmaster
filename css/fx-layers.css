@@ -1,6 +1,4 @@
 .fxmaster-layers-container {
-  display: flex;
-  flex-direction: column;
   gap: 0.4rem;
 }
 
@@ -14,19 +12,32 @@
 
 .fxmaster-layers-container--with-levels .fxmaster-layers-header,
 .fxmaster-layers-container--with-levels .fxmaster-layers-row {
-  grid-template-columns: 4rem minmax(0, 1.8fr) minmax(0, 0.9fr) minmax(0, 0.9fr) minmax(0, 1fr) 6rem;
+  grid-template-columns: 4rem minmax(0, 1.8fr) minmax(0, 0.8fr) minmax(0, 0.9fr) minmax(0, 1.4fr) 6rem;
 }
 
 .fxmaster-layers-header {
-  font-weight: 600;
-  padding: 0.25rem 0.5rem;
-  border-bottom: 1px solid var(--color-border-light-secondary);
+  border-inline: 1px solid transparent;
+}
+
+.fxmaster-layers-col.order {
+  text-align: center;
+}
+
+.fxmaster-layers-col.actions {
+  text-align: end;
 }
 
 .fxmaster-layers-row {
   padding: 0.45rem 0.5rem;
   border: 1px solid var(--color-border-light-secondary);
   border-radius: 4px;
+}
+
+.fxmaster-layers-order {
+  width: 100%;
+  min-width: 0;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .fxmaster-layers-effect {
@@ -46,7 +57,7 @@
 .fxmaster-layers-effect-name,
 .fxmaster-layers-owner,
 .fxmaster-layers-source,
-.fxmaster-layers-level-primary {
+.fxmaster-layers-level-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -58,15 +69,18 @@
 }
 
 .fxmaster-layers-level {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.2rem;
+  display: block;
+  overflow: hidden;
 }
 
-.fxmaster-layers-level-more {
-  flex: 0 0 auto;
-  cursor: help;
-  opacity: 0.75;
+.fxmaster-layers-level-text {
+  display: block;
+}
+
+.fxmaster-layers-row:hover,
+.fxmaster-layers-row:focus-visible {
+  background-color: color-mix(in srgb, var(--color-border-highlight, #ffcf58) 10%, transparent);
+  border-color: var(--color-border-highlight, #ffcf58);
 }
 
 .fxmaster-layers-actions {

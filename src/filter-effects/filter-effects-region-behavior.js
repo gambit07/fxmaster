@@ -1,16 +1,17 @@
 import {
-  fxmReadRegionBehaviorRuntimeState,
+  createRegionVisibilitySchema,
+  getRegionEventMode,
+  getUneditableRegionEffects,
+  handleRegionEventGate,
+} from "../common/region-behavior.js";
+import {
   getRegionPlaceableOrDocumentAdapter,
   resetFlag,
   normalizeDarknessActivationRange,
   prepareFilterOptionsForSceneStorage,
 } from "../utils.js";
 import { packageId } from "../constants.js";
-import {
-  applyLegacyRangeTolerance,
-  createRegionNumberField,
-  RegionSoundSelectionField,
-} from "../utils/region-schema.js";
+import { createRegionEffectParameterSchema } from "../utils/region-schema.js";
 import { buildRegionEffectUid, promoteEffectStackUids } from "../common/effect-stack.js";
 
 /**
@@ -29,8 +30,6 @@ const REGION_ONLY = {
 };
 
 export class FilterRegionBehaviorType extends foundry.data.regionBehaviors.RegionBehaviorType {
-  static LOCALIZATION_PREFIXES = ["FXMASTER.Regions.Filter"];
-
   /**
    * Build the editable schema for this region behavior, including:
    * - Region event gating controls
@@ -39,43 +38,7 @@ export class FilterRegionBehaviorType extends foundry.data.regionBehaviors.Regio
    * @returns {object} Schema definition object for Foundry VTT forms.
    */
   static defineSchema() {
-    const schema = {};
-
-    schema.events = this._createEventsField({
-      events: [CONST.REGION_EVENTS.TOKEN_ENTER, CONST.REGION_EVENTS.TOKEN_EXIT],
-    });
-
-    schema._elev_gateMode = new foundry.data.fields.StringField({
-      required: false,
-      nullable: true,
-      initial: "none",
-      choices: {
-        none: "FXMASTER.Regions.ElevationVisibility.None",
-        pov: "FXMASTER.Regions.ElevationVisibility.POV",
-        targets: "FXMASTER.Regions.ElevationVisibility.Targets",
-      },
-      label: "FXMASTER.Regions.ElevationVisibility.Label",
-      localize: true,
-    });
-
-    const tokenIdField = new foundry.data.fields.StringField({
-      required: false,
-      nullable: true,
-    });
-    schema._elev_tokenTargets = new foundry.data.fields.SetField(tokenIdField, {
-      required: false,
-      nullable: true,
-      label: "FXMASTER.Regions.ElevationVisibility.TokenTargets",
-      localize: true,
-    });
-
-    schema._elev_gmAlwaysVisible = new foundry.data.fields.BooleanField({
-      required: false,
-      nullable: false,
-      initial: false,
-      label: "FXMASTER.Regions.ElevationVisibility.AlwaysVisibleForGM",
-      localize: true,
-    });
+    const schema = createRegionVisibilitySchema(this);
 
     for (const [type, cls] of Object.entries(CONFIG.fxmaster.filterEffects).sort(([, a], [, b]) => {
       const labelA = game.i18n.localize(a.label);
@@ -88,111 +51,7 @@ export class FilterRegionBehaviorType extends foundry.data.regionBehaviors.Regio
         label: `${game.i18n.localize("FXMASTER.Common.Enable")} ${game.i18n.localize(cls.label)}`,
       });
 
-      for (const [param, cfg] of Object.entries(cls.parameters)) {
-        if (cfg?.sceneOnly) continue;
-        let FieldClass = foundry.data.fields.StringField;
-        const opts = {
-          required: false,
-          nullable: true,
-          initial: cfg.value,
-          label: cfg.label,
-        };
-
-        if (cfg.type === "range" || cfg.type === "number") {
-          FieldClass = foundry.data.fields.NumberField;
-          if (cfg.min !== undefined) opts.min = cfg.min;
-          if (cfg.max !== undefined) opts.max = cfg.max;
-          if (cfg.step !== undefined) opts.step = cfg.step;
-          applyLegacyRangeTolerance(opts, cfg);
-        } else if (cfg.type === "range-dual") {
-          schema[`${type}_${param}_min`] = new foundry.data.fields.StringField({
-            required: false,
-            nullable: true,
-            initial: String(cfg.value?.min ?? cfg.min ?? 0),
-            label: cfg.minLabel ?? cfg.label,
-            localize: true,
-          });
-          schema[`${type}_${param}_max`] = new foundry.data.fields.StringField({
-            required: false,
-            nullable: true,
-            initial: String(cfg.value?.max ?? cfg.max ?? 1),
-            label: cfg.maxLabel ?? cfg.label,
-            localize: true,
-          });
-          continue;
-        } else if (cfg.type === "color") {
-          FieldClass = foundry.data.fields.ColorField;
-          Object.assign(opts, { initial: cfg.value.value });
-        }
-
-        if (cfg.type === "color") {
-          schema[`${type}_${param}_apply`] = new foundry.data.fields.BooleanField({
-            required: false,
-            initial: Boolean(cfg.value?.apply),
-            label: "FXMASTER.Params.Tint",
-            localize: true,
-          });
-
-          schema[`${type}_${param}`] = new foundry.data.fields.ColorField({
-            required: false,
-            nullable: true,
-            initial: cfg.value?.value ?? "#ffffff",
-            label: cfg.label,
-          });
-          continue;
-        } else if (cfg.type === "boolean" || cfg.type === "checkbox") {
-          FieldClass = foundry.data.fields.BooleanField;
-          opts.nullable = false;
-          opts.initial = !!cfg.value;
-        } else if (cfg.type === "multi-select") {
-          if (param === "soundFxManualSoundIds") {
-            schema[`${type}_${param}`] = new RegionSoundSelectionField("filter", type, {
-              required: false,
-              nullable: true,
-              initial: cfg.value,
-              label: cfg.label,
-              localize: true,
-            });
-            continue;
-          }
-          const elementField = new foundry.data.fields.StringField({
-            required: false,
-            choices: cfg.options ?? {},
-            label: cfg.label,
-            localize: true,
-          });
-          schema[`${type}_${param}`] = new foundry.data.fields.SetField(elementField, {
-            required: false,
-            nullable: true,
-            initial: cfg.value,
-            label: cfg.label,
-            localize: true,
-          });
-          continue;
-        } else if (cfg.type === "select") {
-          schema[`${type}_${param}`] = new foundry.data.fields.StringField({
-            required: false,
-            nullable: true,
-            initial: cfg.value,
-            choices: cfg.options ?? {},
-            label: cfg.label,
-            localize: true,
-          });
-          continue;
-        } else if (cfg.type === "number-infinity") {
-          schema[`${type}_${param}`] = new foundry.data.fields.StringField({
-            required: false,
-            nullable: true,
-            initial: "",
-            label: cfg.label,
-            localize: true,
-          });
-          continue;
-        }
-
-        schema[`${type}_${param}`] =
-          FieldClass === foundry.data.fields.NumberField ? createRegionNumberField(opts, cfg) : new FieldClass(opts);
-      }
+      Object.assign(schema, createRegionEffectParameterSchema(type, cls.parameters, "filter"));
 
       for (const [pName, cfg] of Object.entries(REGION_ONLY)) {
         schema[`${type}_${pName}`] = new foundry.data.fields.NumberField({
@@ -222,6 +81,7 @@ export class FilterRegionBehaviorType extends foundry.data.regionBehaviors.Regio
     this.__fxmUpdating = true;
     try {
       await super._onUpdate(changed, options, userId);
+      if (options?.fxmasterRegionPaint && Object.keys(changed).every((key) => key === "_id" || key === "flags")) return;
 
       await this._applyFilters();
 
@@ -266,7 +126,8 @@ export class FilterRegionBehaviorType extends foundry.data.regionBehaviors.Regio
 
     const prevFilters = this.parent.getFlag(packageId, "filters") ?? {};
 
-    const nextFilters = Object.entries(CONFIG.fxmaster.filterEffects)
+    const registry = CONFIG.fxmaster.filterEffects;
+    const nextFilters = Object.entries(registry)
       .filter(([type]) => system[`${type}_enabled`])
       .reduce((map, [type, cls]) => {
         const opts = {};
@@ -307,13 +168,13 @@ export class FilterRegionBehaviorType extends foundry.data.regionBehaviors.Regio
         });
         map[type] = { type, options };
         return map;
-      }, {});
+      }, getUneditableRegionEffects(prevFilters, registry, system));
 
     let changedAny = false;
     const diff1 = foundry.utils.diffObject(prevFilters, nextFilters);
     const diff2 = foundry.utils.diffObject(nextFilters, prevFilters);
     if ((!foundry.utils.isEmpty(diff1) || !foundry.utils.isEmpty(diff2)) && game.user.isGM) {
-      if (Object.keys(nextFilters).length) await resetFlag(this.parent, "filters", nextFilters);
+      if (Object.keys(nextFilters).length) await resetFlag(this.parent, "filters", { ...nextFilters });
       else await this.parent.unsetFlag(packageId, "filters");
 
       const regionId = this.parent?.parent?.id ?? this.parent?.region?.id ?? null;
@@ -368,13 +229,7 @@ export class FilterRegionBehaviorType extends foundry.data.regionBehaviors.Regio
    * @returns {"enterExit"|"enter"|"exitOnly"|"none"} The gate mode.
    */
   _getEventModeFromSelection() {
-    const evs = this.events instanceof Set ? this.events : new Set();
-    const hasEnter = evs.has(CONST.REGION_EVENTS.TOKEN_ENTER);
-    const hasExit = evs.has(CONST.REGION_EVENTS.TOKEN_EXIT);
-    if (hasEnter && hasExit) return "enterExit";
-    if (hasEnter) return "enter";
-    if (hasExit) return "exitOnly";
-    return "none";
+    return getRegionEventMode.call(this);
   }
 
   /**
@@ -392,42 +247,6 @@ export class FilterRegionBehaviorType extends foundry.data.regionBehaviors.Regio
    * @param {object} event - Foundry region event payload.
    */
   async _handleRegionEvent(event) {
-    if (!this.events?.size) return;
-    const evt = event.name;
-    const mode = this._getEventModeFromSelection();
-    if (mode === "none" || mode === "exitOnly") return;
-
-    const runtimeGate = fxmReadRegionBehaviorRuntimeState(this.parent, packageId, { snapshot: false });
-    const prev = runtimeGate.eventGate || { mode, latched: false };
-    let latched = !!prev.latched;
-
-    const fxGateMode = runtimeGate.gateMode;
-    const targetIds = new Set(runtimeGate.tokenTargets ?? []);
-    const tokensInRegion = Array.from(event.region?.tokens ?? []);
-    const isTargetToken = (token) => {
-      const document = token?.document ?? token;
-      return targetIds.has(document?.id) || targetIds.has(document?.uuid);
-    };
-
-    const countTargets = () => {
-      if (fxGateMode !== "targets" || targetIds.size === 0) return null;
-      let n = 0;
-      for (const t of tokensInRegion) if (isTargetToken(t)) n++;
-      return n;
-    };
-
-    if (mode === "enterExit") {
-      latched =
-        fxGateMode === "targets" && targetIds.size > 0 ? (countTargets() ?? 0) > 0 : (tokensInRegion.length ?? 0) > 0;
-    } else if (mode === "enter") {
-      if (evt !== CONST.REGION_EVENTS.TOKEN_ENTER) return;
-      latched =
-        fxGateMode === "targets" && targetIds.size > 0 ? (countTargets() ?? 0) > 0 : (tokensInRegion.length ?? 0) > 0;
-    }
-
-    if (prev.mode !== mode || !!prev.latched !== !!latched) {
-      if (!game.user.isGM) return;
-      await this.parent.setFlag(packageId, "eventGate", { mode, latched });
-    }
+    return handleRegionEventGate.call(this, event);
   }
 }

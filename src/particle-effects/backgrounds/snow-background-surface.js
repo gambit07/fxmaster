@@ -1,6 +1,49 @@
 import { ParticleAccumulationBackgroundSurface, clamp } from "./background-surface-base.js";
 import { unwrapParticleBackgroundOption } from "./background-state.js";
 
+/** Continuous trail coverage and independently decoded refill times for both snow backgrounds. */
+const snowTrailSampling = `
+float snowTrailCoverage(vec2 uv, vec2 texel) {
+  vec2 grid = uv / texel - 0.5;
+  vec2 f = fract(grid);
+  vec2 a = 1.0 - f;
+  vec2 w0 = a * a * a / 6.0;
+  vec2 w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+  vec2 w3 = f * f * f / 6.0;
+  vec2 loWeight = w0 + w1;
+  vec2 hiWeight = 1.0 - loWeight;
+  vec2 base = floor(grid) + 0.5;
+  vec2 lo = (base - w0 / loWeight) * texel;
+  vec2 hi = (base + 1.0 + w3 / hiWeight) * texel;
+  float lower = mix(texture2D(uTrailTexture, lo).a, texture2D(uTrailTexture, vec2(hi.x, lo.y)).a, hiWeight.x);
+  float upper = mix(texture2D(uTrailTexture, vec2(lo.x, hi.y)).a, texture2D(uTrailTexture, hi).a, hiWeight.x);
+  return mix(lower, upper, hiWeight.y);
+}
+
+float remainingSnowTrail(vec2 uv) {
+  vec4 stamp = texture2D(uTrailAgeTexture, uv);
+  vec3 bytes = floor(stamp.rgb * 255.0 + 0.5);
+  float age = uTrailClock - dot(bytes, vec3(65536.0, 256.0, 1.0));
+  if (age < 0.0) age += 16777216.0;
+  return stamp.a * (1.0 - smoothstep(0.0, max(0.25, uTrailRefillDuration), age * 0.05));
+}
+
+float snowTrailMask(vec2 world) {
+  if (uTrailsEnabled < 0.5) return 0.0;
+  vec2 uv = (world - uTrailBounds.xy) / max(uTrailBounds.zw, vec2(1.0));
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 0.0;
+  vec2 texel = uTrailTexel;
+  float mask = snowTrailCoverage(uv, texel);
+  if (uTrailRefillEnabled < 0.5 || mask <= 0.0) return mask;
+  vec2 grid = uv / texel - 0.5;
+  vec2 base = (floor(grid) + 0.5) * texel;
+  vec2 f = fract(grid);
+  float lower = mix(remainingSnowTrail(base), remainingSnowTrail(base + vec2(texel.x, 0.0)), f.x);
+  float upper = mix(remainingSnowTrail(base + vec2(0.0, texel.y)), remainingSnowTrail(base + texel), f.x);
+  return mask * mix(lower, upper, f.y);
+}
+`;
+
 export const SNOW_BACKGROUND_FRAGMENT_SHADER = `
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
@@ -17,7 +60,6 @@ uniform float uFillVariation;
 uniform float uDriftStrength;
 uniform float uDriftScale;
 uniform vec2 uWind;
-uniform mat3 uCssToWorld;
 uniform vec3 uColor;
 uniform sampler2D uTrailTexture;
 uniform sampler2D uTrailAgeTexture;
@@ -80,92 +122,7 @@ float fbm3(vec2 p) {
 }
 
 
-float sampleTrailAlpha(vec2 uv) {
-  return texture2D(uTrailTexture, clamp(uv, vec2(0.0), vec2(1.0))).a;
-}
-
-float sampleFilteredTrailMask(vec2 uv, vec2 texel) {
-  vec2 tx = max(texel, vec2(0.00001));
-  vec2 nearTx = tx * 0.55;
-  vec2 farTx = tx * 1.35;
-  float center = sampleTrailAlpha(uv);
-
-  float nearAxial = (
-    sampleTrailAlpha(uv + vec2(nearTx.x, 0.0)) +
-    sampleTrailAlpha(uv - vec2(nearTx.x, 0.0)) +
-    sampleTrailAlpha(uv + vec2(0.0, nearTx.y)) +
-    sampleTrailAlpha(uv - vec2(0.0, nearTx.y))
-  ) * 0.25;
-  float nearDiagonal = (
-    sampleTrailAlpha(uv + nearTx) +
-    sampleTrailAlpha(uv - nearTx) +
-    sampleTrailAlpha(uv + vec2(nearTx.x, -nearTx.y)) +
-    sampleTrailAlpha(uv + vec2(-nearTx.x, nearTx.y))
-  ) * 0.25;
-  float farAxial = (
-    sampleTrailAlpha(uv + vec2(farTx.x, 0.0)) +
-    sampleTrailAlpha(uv - vec2(farTx.x, 0.0)) +
-    sampleTrailAlpha(uv + vec2(0.0, farTx.y)) +
-    sampleTrailAlpha(uv - vec2(0.0, farTx.y))
-  ) * 0.25;
-  float farDiagonal = (
-    sampleTrailAlpha(uv + farTx) +
-    sampleTrailAlpha(uv - farTx) +
-    sampleTrailAlpha(uv + vec2(farTx.x, -farTx.y)) +
-    sampleTrailAlpha(uv + vec2(-farTx.x, farTx.y))
-  ) * 0.25;
-
-  float blur = center * 0.34 + nearAxial * 0.24 + nearDiagonal * 0.12 + farAxial * 0.20 + farDiagonal * 0.10;
-  float feather = center * 0.18 + nearAxial * 0.24 + nearDiagonal * 0.16 + farAxial * 0.22 + farDiagonal * 0.20;
-  float mask = max(center * 0.70, max(blur, feather * 1.02));
-  mask = smoothstep(0.010, 0.90, mask);
-  return mask * mask * (3.0 - 2.0 * mask);
-}
-
-vec4 chooseTrailAge(vec4 best, vec4 candidate) {
-  if (candidate.a > best.a) return candidate;
-  return best;
-}
-
-vec4 sampleTrailAge(vec2 uv, vec2 texel) {
-  vec2 tx = max(texel, vec2(0.00001));
-  vec4 best = texture2D(uTrailAgeTexture, clamp(uv, vec2(0.0), vec2(1.0)));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(tx.x, 0.0), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - vec2(tx.x, 0.0), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(0.0, tx.y), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - vec2(0.0, tx.y), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + tx, vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - tx, vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(tx.x, -tx.y), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(-tx.x, tx.y), vec2(0.0), vec2(1.0))));
-  vec2 wide = tx * 1.85;
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(wide.x, 0.0), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - vec2(wide.x, 0.0), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(0.0, wide.y), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - vec2(0.0, wide.y), vec2(0.0), vec2(1.0))));
-  return best;
-}
-
-float sampleTrailAgeCoverage(vec2 uv, vec2 texel) {
-  vec2 tx = max(texel, vec2(0.00001));
-  float center = texture2D(uTrailAgeTexture, clamp(uv, vec2(0.0), vec2(1.0))).a;
-  float axial = 0.0;
-  axial += texture2D(uTrailAgeTexture, clamp(uv + vec2(tx.x, 0.0), vec2(0.0), vec2(1.0))).a;
-  axial += texture2D(uTrailAgeTexture, clamp(uv - vec2(tx.x, 0.0), vec2(0.0), vec2(1.0))).a;
-  axial += texture2D(uTrailAgeTexture, clamp(uv + vec2(0.0, tx.y), vec2(0.0), vec2(1.0))).a;
-  axial += texture2D(uTrailAgeTexture, clamp(uv - vec2(0.0, tx.y), vec2(0.0), vec2(1.0))).a;
-  axial *= 0.25;
-
-  float diagonal = 0.0;
-  diagonal += texture2D(uTrailAgeTexture, clamp(uv + tx, vec2(0.0), vec2(1.0))).a;
-  diagonal += texture2D(uTrailAgeTexture, clamp(uv - tx, vec2(0.0), vec2(1.0))).a;
-  diagonal += texture2D(uTrailAgeTexture, clamp(uv + vec2(tx.x, -tx.y), vec2(0.0), vec2(1.0))).a;
-  diagonal += texture2D(uTrailAgeTexture, clamp(uv + vec2(-tx.x, tx.y), vec2(0.0), vec2(1.0))).a;
-  diagonal *= 0.25;
-
-  float coverage = center * 0.50 + axial * 0.34 + diagonal * 0.16;
-  return smoothstep(0.025, 0.72, coverage);
-}
+${snowTrailSampling}
 
 void main() {
   float progress = clamp(uProgress, 0.0, 1.0);
@@ -174,7 +131,7 @@ void main() {
     return;
   }
 
-  vec2 world = (uCssToWorld * vec3(vCssCoord, 1.0)).xy;
+  vec2 world = vCssCoord;
   float grid = max(1.0, uGridSize);
   vec2 p = world / grid;
 
@@ -231,28 +188,7 @@ void main() {
     1.05
   );
 
-  float trailMask = 0.0;
-  if (uTrailsEnabled > 0.5) {
-    vec2 trailSize = max(uTrailBounds.zw, vec2(1.0));
-    vec2 trailUv = (world - uTrailBounds.xy) / trailSize;
-    float inside =
-      step(0.0, trailUv.x) * step(trailUv.x, 1.0) *
-      step(0.0, trailUv.y) * step(trailUv.y, 1.0);
-    vec2 sampledTrailUv = clamp(trailUv, vec2(0.0), vec2(1.0));
-    vec2 trailTexel = max(uTrailTexel, vec2(0.00001));
-    trailMask = sampleFilteredTrailMask(sampledTrailUv, trailTexel) * inside;
-
-    if (uTrailRefillEnabled > 0.5) {
-      vec4 ageSample = sampleTrailAge(sampledTrailUv, trailTexel);
-      vec3 stampBytes = floor(ageSample.rgb * 255.0 + 0.5);
-      float stampUnits = dot(stampBytes, vec3(65536.0, 256.0, 1.0));
-      float ageUnits = mod(uTrailClock - stampUnits + 16777216.0, 16777216.0);
-      float ageSeconds = ageUnits * 0.05;
-      float remaining = clamp(1.0 - ageSeconds / max(0.25, uTrailRefillDuration), 0.0, 1.0);
-      remaining = remaining * remaining * (3.0 - 2.0 * remaining);
-      trailMask *= remaining * sampleTrailAgeCoverage(sampledTrailUv, trailTexel);
-    }
-  }
+  float trailMask = snowTrailMask(world);
   float trailCut = clamp(trailMask * uTrailStrength, 0.0, 1.0);
   float trackedHeight = mix(height, max(0.12, height * 0.30), trailCut);
 
@@ -285,7 +221,6 @@ uniform float uFillVariation;
 uniform float uDriftStrength;
 uniform float uDriftScale;
 uniform vec2 uWind;
-uniform mat3 uCssToWorld;
 uniform vec3 uColor;
 uniform sampler2D uTrailTexture;
 uniform sampler2D uTrailAgeTexture;
@@ -353,92 +288,7 @@ float fbm3(vec2 p) {
 }
 
 
-float sampleTrailAlpha(vec2 uv) {
-  return texture2D(uTrailTexture, clamp(uv, vec2(0.0), vec2(1.0))).a;
-}
-
-float sampleFilteredTrailMask(vec2 uv, vec2 texel) {
-  vec2 tx = max(texel, vec2(0.00001));
-  vec2 nearTx = tx * 0.55;
-  vec2 farTx = tx * 1.35;
-  float center = sampleTrailAlpha(uv);
-
-  float nearAxial = (
-    sampleTrailAlpha(uv + vec2(nearTx.x, 0.0)) +
-    sampleTrailAlpha(uv - vec2(nearTx.x, 0.0)) +
-    sampleTrailAlpha(uv + vec2(0.0, nearTx.y)) +
-    sampleTrailAlpha(uv - vec2(0.0, nearTx.y))
-  ) * 0.25;
-  float nearDiagonal = (
-    sampleTrailAlpha(uv + nearTx) +
-    sampleTrailAlpha(uv - nearTx) +
-    sampleTrailAlpha(uv + vec2(nearTx.x, -nearTx.y)) +
-    sampleTrailAlpha(uv + vec2(-nearTx.x, nearTx.y))
-  ) * 0.25;
-  float farAxial = (
-    sampleTrailAlpha(uv + vec2(farTx.x, 0.0)) +
-    sampleTrailAlpha(uv - vec2(farTx.x, 0.0)) +
-    sampleTrailAlpha(uv + vec2(0.0, farTx.y)) +
-    sampleTrailAlpha(uv - vec2(0.0, farTx.y))
-  ) * 0.25;
-  float farDiagonal = (
-    sampleTrailAlpha(uv + farTx) +
-    sampleTrailAlpha(uv - farTx) +
-    sampleTrailAlpha(uv + vec2(farTx.x, -farTx.y)) +
-    sampleTrailAlpha(uv + vec2(-farTx.x, farTx.y))
-  ) * 0.25;
-
-  float blur = center * 0.34 + nearAxial * 0.24 + nearDiagonal * 0.12 + farAxial * 0.20 + farDiagonal * 0.10;
-  float feather = center * 0.18 + nearAxial * 0.24 + nearDiagonal * 0.16 + farAxial * 0.22 + farDiagonal * 0.20;
-  float mask = max(center * 0.70, max(blur, feather * 1.02));
-  mask = smoothstep(0.010, 0.90, mask);
-  return mask * mask * (3.0 - 2.0 * mask);
-}
-
-vec4 chooseTrailAge(vec4 best, vec4 candidate) {
-  if (candidate.a > best.a) return candidate;
-  return best;
-}
-
-vec4 sampleTrailAge(vec2 uv, vec2 texel) {
-  vec2 tx = max(texel, vec2(0.00001));
-  vec4 best = texture2D(uTrailAgeTexture, clamp(uv, vec2(0.0), vec2(1.0)));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(tx.x, 0.0), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - vec2(tx.x, 0.0), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(0.0, tx.y), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - vec2(0.0, tx.y), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + tx, vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - tx, vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(tx.x, -tx.y), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(-tx.x, tx.y), vec2(0.0), vec2(1.0))));
-  vec2 wide = tx * 1.85;
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(wide.x, 0.0), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - vec2(wide.x, 0.0), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv + vec2(0.0, wide.y), vec2(0.0), vec2(1.0))));
-  best = chooseTrailAge(best, texture2D(uTrailAgeTexture, clamp(uv - vec2(0.0, wide.y), vec2(0.0), vec2(1.0))));
-  return best;
-}
-
-float sampleTrailAgeCoverage(vec2 uv, vec2 texel) {
-  vec2 tx = max(texel, vec2(0.00001));
-  float center = texture2D(uTrailAgeTexture, clamp(uv, vec2(0.0), vec2(1.0))).a;
-  float axial = 0.0;
-  axial += texture2D(uTrailAgeTexture, clamp(uv + vec2(tx.x, 0.0), vec2(0.0), vec2(1.0))).a;
-  axial += texture2D(uTrailAgeTexture, clamp(uv - vec2(tx.x, 0.0), vec2(0.0), vec2(1.0))).a;
-  axial += texture2D(uTrailAgeTexture, clamp(uv + vec2(0.0, tx.y), vec2(0.0), vec2(1.0))).a;
-  axial += texture2D(uTrailAgeTexture, clamp(uv - vec2(0.0, tx.y), vec2(0.0), vec2(1.0))).a;
-  axial *= 0.25;
-
-  float diagonal = 0.0;
-  diagonal += texture2D(uTrailAgeTexture, clamp(uv + tx, vec2(0.0), vec2(1.0))).a;
-  diagonal += texture2D(uTrailAgeTexture, clamp(uv - tx, vec2(0.0), vec2(1.0))).a;
-  diagonal += texture2D(uTrailAgeTexture, clamp(uv + vec2(tx.x, -tx.y), vec2(0.0), vec2(1.0))).a;
-  diagonal += texture2D(uTrailAgeTexture, clamp(uv + vec2(-tx.x, tx.y), vec2(0.0), vec2(1.0))).a;
-  diagonal *= 0.25;
-
-  float coverage = center * 0.50 + axial * 0.34 + diagonal * 0.16;
-  return smoothstep(0.025, 0.72, coverage);
-}
+${snowTrailSampling}
 
 float snowstormSweepSheet(vec2 p) {
   float opacity = clamp(uSnowstormSweepOpacity, 0.0, 1.0);
@@ -467,7 +317,7 @@ void main() {
     return;
   }
 
-  vec2 world = (uCssToWorld * vec3(vCssCoord, 1.0)).xy;
+  vec2 world = vCssCoord;
   float grid = max(1.0, uGridSize);
   vec2 p = world / grid;
 
@@ -524,28 +374,7 @@ void main() {
     1.05
   );
 
-  float trailMask = 0.0;
-  if (uTrailsEnabled > 0.5) {
-    vec2 trailSize = max(uTrailBounds.zw, vec2(1.0));
-    vec2 trailUv = (world - uTrailBounds.xy) / trailSize;
-    float inside =
-      step(0.0, trailUv.x) * step(trailUv.x, 1.0) *
-      step(0.0, trailUv.y) * step(trailUv.y, 1.0);
-    vec2 sampledTrailUv = clamp(trailUv, vec2(0.0), vec2(1.0));
-    vec2 trailTexel = max(uTrailTexel, vec2(0.00001));
-    trailMask = sampleFilteredTrailMask(sampledTrailUv, trailTexel) * inside;
-
-    if (uTrailRefillEnabled > 0.5) {
-      vec4 ageSample = sampleTrailAge(sampledTrailUv, trailTexel);
-      vec3 stampBytes = floor(ageSample.rgb * 255.0 + 0.5);
-      float stampUnits = dot(stampBytes, vec3(65536.0, 256.0, 1.0));
-      float ageUnits = mod(uTrailClock - stampUnits + 16777216.0, 16777216.0);
-      float ageSeconds = ageUnits * 0.05;
-      float remaining = clamp(1.0 - ageSeconds / max(0.25, uTrailRefillDuration), 0.0, 1.0);
-      remaining = remaining * remaining * (3.0 - 2.0 * remaining);
-      trailMask *= remaining * sampleTrailAgeCoverage(sampledTrailUv, trailTexel);
-    }
-  }
+  float trailMask = snowTrailMask(world);
   float trailCut = clamp(trailMask * uTrailStrength, 0.0, 1.0);
   float trackedHeight = mix(height, max(0.12, height * 0.30), trailCut);
 

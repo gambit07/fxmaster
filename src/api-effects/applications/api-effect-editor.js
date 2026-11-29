@@ -214,7 +214,7 @@ export class ApiEffectEditor extends FXMasterBaseFormV2 {
     if (pos) {
       await new Promise((r) => requestAnimationFrame(r));
 
-      const element = this.element?.[0] ?? this.element ?? null;
+      const element = this.element ?? null;
       if (!element || element.isConnected === false) return;
 
       const next = {};
@@ -223,7 +223,7 @@ export class ApiEffectEditor extends FXMasterBaseFormV2 {
       if (Number.isFinite(pos.width)) next.width = pos.width;
 
       try {
-        const liveElement = this.element?.[0] ?? this.element ?? null;
+        const liveElement = this.element ?? null;
         if (!liveElement || liveElement.isConnected === false) return;
         if (Object.keys(next).length) await this.setPosition(next);
       } catch (err) {

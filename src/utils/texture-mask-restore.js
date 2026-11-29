@@ -1,3 +1,5 @@
+import { isFullRenderTexture } from "./render-state.js";
+import { renderTexturePass } from "./render-texture-pass.js";
 import { logger } from "../logger.js";
 
 /** Render full-frame texture restores without an intermediate sprite-mask filter target. */
@@ -12,33 +14,6 @@ export class TextureMaskRestore {
     this.sequenceContainer = null;
     this.sequenceOperations = null;
     this.sequenceFailed = false;
-  }
-
-  /**
-   * Accept complete, untrimmed render textures with normalized UV coordinates.
-   * @param {PIXI.Texture} texture
-   * @returns {boolean}
-   */
-  #isFullRenderTexture(texture) {
-    const base = texture?.baseTexture;
-    const frame = texture?.frame;
-    const orig = texture?.orig;
-    return (
-      !!texture &&
-      !texture.destroyed &&
-      texture.valid === true &&
-      !!base?.framebuffer &&
-      !base.destroyed &&
-      base.valid === true &&
-      !texture.trim &&
-      !texture.rotate &&
-      frame?.x === 0 &&
-      frame?.y === 0 &&
-      frame.width === base.width &&
-      frame.height === base.height &&
-      orig?.width === frame.width &&
-      orig?.height === frame.height
-    );
   }
 
   /**
@@ -69,14 +44,16 @@ export class TextureMaskRestore {
       uniform sampler2D sourceSampler;
       uniform sampler2D maskSampler;
       uniform float npmAlpha;
+      uniform float useMaskAlpha;
       void main() {
         vec4 source = texture2D(sourceSampler, vTextureCoord);
         vec4 mask = texture2D(maskSampler, vTextureCoord);
-        float coverage = mask.r * (1.0 - npmAlpha * (1.0 - mask.a));
+        float redCoverage = mask.r * (1.0 - npmAlpha * (1.0 - mask.a));
+        float coverage = mix(redCoverage, mask.a, useMaskAlpha);
         gl_FragColor = source * coverage;
       }
       `,
-      { sourceSampler: PIXI.Texture.EMPTY, maskSampler: PIXI.Texture.EMPTY, npmAlpha: 0 },
+      { sourceSampler: PIXI.Texture.EMPTY, maskSampler: PIXI.Texture.EMPTY, npmAlpha: 0, useMaskAlpha: 0 },
     );
     this.mesh = new PIXI.Mesh(this.geometry, this.shader);
     this.mesh.name = "fxmasterTextureMaskRestore";
@@ -87,21 +64,22 @@ export class TextureMaskRestore {
   }
 
   /**
-   * Restore source pixels through the mask's red channel using normal premultiplied blending.
+   * Restore source pixels through red-channel masks or alpha-channel artwork coverage using normal premultiplied blending.
    * @param {PIXI.Renderer} renderer
    * @param {PIXI.RenderTexture} mask
    * @param {PIXI.RenderTexture} source
    * @param {PIXI.RenderTexture} output
    * @param {{width:number,height:number}} viewport
+   * @param {boolean} [useMaskAlpha] Whether coverage comes from alpha instead of red.
    * @returns {boolean} Whether the direct restore completed.
    */
-  render(renderer, mask, source, output, { width, height }) {
+  render(renderer, mask, source, output, { width, height }, useMaskAlpha = mask?.__fxmasterCoverageKind === "tiles") {
     const unsupported =
       this.failed ||
       !renderer ||
-      !this.#isFullRenderTexture(source) ||
-      !this.#isFullRenderTexture(mask) ||
-      !this.#isFullRenderTexture(output) ||
+      !isFullRenderTexture(source) ||
+      !isFullRenderTexture(mask) ||
+      !isFullRenderTexture(output) ||
       !source.baseTexture.alphaMode ||
       source.baseTexture === output.baseTexture ||
       mask.baseTexture === output.baseTexture ||
@@ -116,7 +94,8 @@ export class TextureMaskRestore {
       this.shader.uniforms.sourceSampler = source;
       this.shader.uniforms.maskSampler = mask;
       this.shader.uniforms.npmAlpha = mask.baseTexture.alphaMode ? 0 : 1;
-      renderer.render(mesh, { renderTexture: output, clear: false, skipUpdateTransform: false });
+      this.shader.uniforms.useMaskAlpha = useMaskAlpha ? 1 : 0;
+      renderTexturePass(renderer, mesh, { renderTexture: output, clear: false, skipUpdateTransform: false });
 
       return true;
     } catch (err) {
@@ -129,6 +108,7 @@ export class TextureMaskRestore {
       if (this.shader?.uniforms) {
         this.shader.uniforms.sourceSampler = PIXI.Texture.EMPTY;
         this.shader.uniforms.maskSampler = PIXI.Texture.EMPTY;
+        this.shader.uniforms.useMaskAlpha = 0;
       }
     }
   }
@@ -152,15 +132,15 @@ export class TextureMaskRestore {
       !renderer.context?.isLost &&
       Array.isArray(operations) &&
       operations.length > 1 &&
-      this.#isFullRenderTexture(output) &&
+      isFullRenderTexture(output) &&
       Number.isFinite(width) &&
       width > 0 &&
       Number.isFinite(height) &&
       height > 0 &&
       operations.every(
         (operation) =>
-          this.#isFullRenderTexture(operation?.mask) &&
-          this.#isFullRenderTexture(operation?.source) &&
+          isFullRenderTexture(operation?.mask) &&
+          isFullRenderTexture(operation?.source) &&
           operation.source.baseTexture.alphaMode &&
           operation.source.baseTexture !== output.baseTexture &&
           operation.mask.baseTexture !== output.baseTexture,
@@ -185,7 +165,11 @@ export class TextureMaskRestore {
         this.sequenceContainer._render = (activeRenderer) => this.#renderSequenceContents(activeRenderer);
       }
       this.sequenceOperations = operations;
-      renderer.render(this.sequenceContainer, { renderTexture: output, clear: false, skipUpdateTransform: true });
+      renderTexturePass(renderer, this.sequenceContainer, {
+        renderTexture: output,
+        clear: false,
+        skipUpdateTransform: true,
+      });
 
       return true;
     } catch (err) {
@@ -198,6 +182,7 @@ export class TextureMaskRestore {
       if (this.shader?.uniforms) {
         this.shader.uniforms.sourceSampler = PIXI.Texture.EMPTY;
         this.shader.uniforms.maskSampler = PIXI.Texture.EMPTY;
+        this.shader.uniforms.useMaskAlpha = 0;
       }
     }
   }
@@ -211,12 +196,46 @@ export class TextureMaskRestore {
       this.shader.uniforms.sourceSampler = source;
       this.shader.uniforms.maskSampler = mask;
       this.shader.uniforms.npmAlpha = mask.baseTexture.alphaMode ? 0 : 1;
+      this.shader.uniforms.useMaskAlpha = mask.__fxmasterCoverageKind === "tiles" ? 1 : 0;
       this.mesh.render(renderer);
     }
   }
 
+  /**
+   * Return an alpha-channel sprite mask for the filtered restore fallback.
+   * @param {PIXI.Sprite} sprite
+   * @returns {PIXI.MaskData}
+   */
+  getAlphaSpriteMask(sprite) {
+    if (!this.alphaMaskData) {
+      const filter = new PIXI.SpriteMaskFilter(
+        undefined,
+        `
+        varying vec2 vTextureCoord;
+        varying vec2 vMaskCoord;
+        uniform sampler2D uSampler;
+        uniform sampler2D mask;
+        uniform float alpha;
+        uniform vec4 maskClamp;
+        void main() {
+          float clip = step(maskClamp.x, vMaskCoord.x) * step(maskClamp.y, vMaskCoord.y)
+            * step(vMaskCoord.x, maskClamp.z) * step(vMaskCoord.y, maskClamp.w);
+          float coverage = texture2D(mask, vMaskCoord).a * alpha * clip;
+          gl_FragColor = texture2D(uSampler, vTextureCoord) * coverage;
+        }
+        `,
+      );
+      this.alphaMaskData = new PIXI.MaskData(sprite);
+      this.alphaMaskData.filter = filter;
+    }
+    this.alphaMaskData.maskObject = sprite;
+    return this.alphaMaskData;
+  }
+
   /** Release owned quad resources without destroying sampled textures or shared shader programs. */
   destroy() {
+    this.alphaMaskData?.filter?.destroy();
+    this.alphaMaskData = null;
     this.sequenceContainer?.destroy();
     this.sequenceContainer = null;
     this.sequenceOperations = null;

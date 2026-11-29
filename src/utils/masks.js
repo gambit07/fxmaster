@@ -1,5 +1,16 @@
+import { tokenIsDirectlyHovered } from "./token-helpers.js";
+import { getRenderedHoverFadeState, getRenderedOcclusionState } from "./native-render-state.js";
+import {
+  displayObjectHasVisiblePixels as _displayObjectHasVisiblePixels,
+  getTokenCenterPoint as _getTokenCenterPoint,
+  resolveTilePlaceable as _resolveTilePlaceable,
+  destroyTextureDeferred as _destroyTextureDeferred,
+} from "./canvas-helpers.js";
+import { renderTexturePass } from "./render-texture-pass.js";
 import { SceneObjectCaptureBatch } from "./scene-object-capture-batch.js";
 import { LiveTileMaskBatch } from "./live-tile-mask-batch.js";
+import { TileSpriteContent } from "./tile-sprite-content.js";
+import { DynamicRingMaskBatch } from "./dynamic-ring-mask-batch.js";
 import { CutoutMaskPass } from "./cutout-mask-pass.js";
 import { SceneMaskPass } from "./scene-mask-pass.js";
 import { SurfaceCoveragePass } from "./surface-coverage-pass.js";
@@ -43,9 +54,9 @@ import {
   fxmResolveLevelIdsFromConfiguredSources,
   fxmGetLevelTexturePlan,
   fxmCollectComparableSourcePaths,
+  fxmGetComparableSourcePathResult,
   fxmCreateSourcePathContext,
   fxmLinkedPlaceableFromDisplayObject,
-  fxmGetPublicHoverFadeState,
   fxmGetCanvasLevelTextureSurfaceOcclusion,
   fxmGetPlaceableTargetAlphaCompat,
   fxmUpdateDisplayObjectWorldTransform,
@@ -71,13 +82,22 @@ let _tmpTokensEraseSprite = null;
 let _tmpTileMaskClearContainer = null;
 let _tmpTileMaskSpriteContainer = null;
 let _tmpLiveTileMaskBatch = null;
+let _tileSpriteContent = null;
+let _tmpDynamicRingMaskBatch = null;
 let _sceneObjectCaptureBatch = null;
-let _tmpTileRadialRevealTileRT = null;
-let _tmpTileRadialRevealShapeRT = null;
+/**
+ * @type {WeakMap<object|Function, object>}
+ */
+let _preservedObjectCacheKeys = new WeakMap();
+/** Monotonic identities prevent cache-key collisions after signature caches are cleared. */
+let _nativePreservedObjectSerial = 0;
+let _tmpTileWeatherRevealSolidRT = null;
+let _tmpTileWeatherRevealVisibleRT = null;
+let _tmpTileWeatherRevealPass = null;
+let _tmpTileWeatherRevealSprite = null;
+let _tmpTileWeatherRevealFilter = null;
 let _tmpTileRadialRevealShapeContainer = null;
 let _tmpTileRadialRevealGraphics = null;
-let _tmpTileRadialRevealSprite = null;
-let _tmpTileRadialRevealFilter = null;
 let _tmpTileRadialVisibleRT = null;
 let _tmpTileRadialVisibleSprite = null;
 let _tmpTokenMaskContainer = null;
@@ -100,13 +120,45 @@ let _tmpUpperLevelCoveragePass = null;
 let _tmpUpperLevelCoverageCacheKey = null;
 let _tmpUpperLevelCoverageCacheValue = undefined;
 
-/** @type {WeakMap<object, {values:Array<*>, signature:string}>} */
+/** Compact identities remain unique when coverage caches are cleared. */
+let _belowObjectCoverageSerial = 0;
+
+/** @type {WeakMap<object, {values:Array<*>, signature:string, key:string}>} */
 let _tileCoverageSignatureCache = new WeakMap();
 
-/** @type {WeakMap<object, {values:Array<*>, signature:string}>} */
+/** @type {WeakMap<object, {values:Array<*>, signature:string, key:string}>} */
 let _tokenCoverageSignatureCache = new WeakMap();
 const _orderedTokenMaskEligibility = Symbol("orderedTokenMaskEligibility");
-let _tokenTransformKeyCache = new WeakMap();
+const TILE_WEATHER_REVEAL_FRAGMENT = `
+  precision highp float;
+  varying vec2 vTextureCoord;
+  uniform sampler2D uSampler;
+  uniform sampler2D occlusionSampler;
+  void main() {
+    float solid = texture2D(uSampler, vTextureCoord).a;
+    float visible = texture2D(occlusionSampler, vTextureCoord).a;
+    float coverage = max(solid - visible, 0.0);
+    gl_FragColor = vec4(coverage);
+  }
+`;
+const TILE_WEATHER_REVEAL_FILTER_FRAGMENT = `
+  precision highp float;
+  varying vec2 vTextureCoord;
+  uniform sampler2D uSampler;
+  uniform sampler2D occlusionSampler;
+  uniform vec4 inputSize;
+  uniform vec4 outputFrame;
+  uniform vec2 viewSize;
+  void main() {
+    float solid = texture2D(uSampler, vTextureCoord).a;
+    vec2 visibleUv = (vTextureCoord * inputSize.xy + outputFrame.xy) / viewSize;
+    float visible = texture2D(occlusionSampler, visibleUv).a;
+    float coverage = max(solid - visible, 0.0);
+    gl_FragColor = vec4(coverage);
+  }
+`;
+const TILE_WEATHER_REVEAL_UV_MATRIX = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+let _coverageTransformKeyCache = new WeakMap();
 let _tokenTextureKeyCache = new WeakMap();
 
 let _tileOccludedTokensFrameKey = null;
@@ -151,7 +203,7 @@ const SCENE_MASK_WORLD_ATLAS_MIN_PIXELS_PER_WORLD = 0.125;
 const SCENE_MASK_WORLD_ATLAS_MAX_TEXTURE_AREA = 8_000_000;
 
 /**
- * Return configured Level ids matched by a live surface texture path.
+ * Resolve configured Level ids using validated source results without copying covered roots.
  *
  * @param {{mesh?: unknown, object?: unknown, document?: unknown, level?: unknown}} surface
  * @param {foundry.documents.Level[]} levels
@@ -160,14 +212,34 @@ const SCENE_MASK_WORLD_ATLAS_MAX_TEXTURE_AREA = 8_000_000;
  * @private
  */
 function _resolveSurfaceConfiguredLevelIds(surface, levels, context = null) {
-  const paths = new Set();
-  const seen = new Set();
+  if (context?.texturePlans?.size > 0) {
+    const scene =
+      surface?.document?.parent ?? surface?.object?.document?.parent ?? surface?.level?.parent ?? canvas?.scene ?? null;
+    const plan = context.texturePlans.get(scene);
+    if (plan && plan.byNormalizedSrc.size === 0) return new Set();
+  }
+
   const sourcePaths = context?.sourcePaths ?? null;
-  fxmCollectComparableSourcePaths(surface?.mesh, paths, seen, sourcePaths);
-  fxmCollectComparableSourcePaths(surface?.object, paths, seen, sourcePaths);
-  fxmCollectComparableSourcePaths(surface?.document, paths, seen, sourcePaths);
-  fxmCollectComparableSourcePaths(surface?.level, paths, seen, sourcePaths);
-  if (!paths.size) return new Set();
+  let paths = null;
+  let seen = null;
+  let borrowed = true;
+  for (const key of ["mesh", "object", "document", "level"]) {
+    const value = surface?.[key];
+    if (!value || seen?.has(value)) continue;
+    if (paths === null) {
+      const result = fxmGetComparableSourcePathResult(value, sourcePaths);
+      paths = result.paths;
+      seen = result.seen;
+      continue;
+    }
+    if (borrowed) {
+      paths = new Set(paths);
+      seen = new Set(seen);
+      borrowed = false;
+    }
+    fxmCollectComparableSourcePaths(value, paths, seen, sourcePaths);
+  }
+  if (!paths?.size) return new Set();
 
   const scene =
     surface?.document?.parent ?? surface?.object?.document?.parent ?? surface?.level?.parent ?? canvas?.scene ?? null;
@@ -268,15 +340,7 @@ function _levelSurfaceRevealExposesBelowObjectMask(reveal) {
 function _displayObjectUsesSurfaceOcclusion(object) {
   const surfaceMode = Number(globalThis.CONST?.OCCLUSION_MODES?.SURFACE);
   const occlusionMode = Number(object?.occlusionMode ?? 0);
-  if (Number.isFinite(surfaceMode)) return !!(occlusionMode & surfaceMode);
-  return Number(object?._occlusionState?.surface ?? 0) > 0;
-}
-
-function _displayObjectHasVisiblePixels(object) {
-  if (!fxmPrimaryCanvasObjectIsLive(object)) return false;
-  if (object.visible === false || object.renderable === false) return false;
-  const alpha = Number(object.worldAlpha ?? object.alpha ?? 1);
-  return !(Number.isFinite(alpha) && alpha <= 0.001);
+  return Number.isFinite(surfaceMode) && !!(occlusionMode & surfaceMode);
 }
 
 function _resolveLiveSurfaceObject(primaryObject, linkedObject) {
@@ -323,11 +387,12 @@ function _upperLevelCoverageFrameKey(likeRT) {
   const hoverKey = Number.isFinite(hoverFadeElevation) ? hoverFadeElevation.toFixed(3) : "none";
   let surfaceStateKey = "surface-state-unavailable";
   try {
-    surfaceStateKey =
-      getCanvasLiveLevelSurfaceState(canvas?.scene ?? null, {
-        presynced: true,
-        includeTransientFades: false,
-      })?.key ?? surfaceStateKey;
+    const surfaceState = getCanvasLiveLevelSurfaceState(canvas?.scene ?? null, {
+      presynced: true,
+      includeTransientFades: false,
+      cameraInvalidates: !atlas,
+    });
+    surfaceStateKey = surfaceState.__fxmasterSignatureKey ?? surfaceState.key;
   } catch (err) {
     logger.debug("FXMaster:", err);
   }
@@ -475,7 +540,6 @@ function _collectUnrevealedUpperLevelSurfaceObjectsForCurrentView({ includeOffsc
       ? liveObject
       : null;
     if (!captureObject) continue;
-    if (!includeOffscreen && !_displayObjectIntersectsCssViewport(captureObject)) continue;
 
     const document = mesh?.level?.document ?? mesh?.level ?? object?.document ?? object ?? null;
     const level = mesh?.level ?? object?.level ?? document?.level ?? null;
@@ -517,7 +581,6 @@ function _collectUnrevealedUpperLevelSurfaceObjectsForCurrentView({ includeOffsc
       ? liveObject
       : null;
     if (!captureObject) continue;
-    if (!includeOffscreen && !_displayObjectIntersectsCssViewport(captureObject)) continue;
 
     const document = tileObject.document ?? null;
     const level = mesh?.level ?? tileObject?.level ?? document?.level ?? null;
@@ -543,7 +606,7 @@ function _collectUnrevealedUpperLevelSurfaceObjectsForCurrentView({ includeOffsc
     push(captureObject);
   }
 
-  return objects;
+  return includeOffscreen ? objects : objects.filter(_displayObjectIntersectsCssViewport);
 }
 
 /**
@@ -580,7 +643,7 @@ function _renderUpperLevelSurfaceProxyIntoRT(object, renderTexture) {
   container.addChild(sprite);
 
   try {
-    renderer.render(container, { renderTexture, clear: false, skipUpdateTransform: false });
+    renderTexturePass(renderer, container, { renderTexture, clear: false, skipUpdateTransform: false });
     return true;
   } catch (err) {
     logger.debug("FXMaster:", err);
@@ -723,7 +786,7 @@ function _compositeUpperLevelSurfaceCoverageIntoRT(targetRT, sourceRT, object, s
   sprite.filters = [filter];
 
   try {
-    renderer.render(sprite, { renderTexture: targetRT, clear: false, skipUpdateTransform: false });
+    renderTexturePass(renderer, sprite, { renderTexture: targetRT, clear: false, skipUpdateTransform: false });
     return true;
   } catch (err) {
     logger.debug("FXMaster:", err);
@@ -761,7 +824,7 @@ function _renderUpperLevelSurfaceCoverageIntoRT(object, coverageRT) {
     try {
       const parentToStage = object?.parent ? stageLocalMatrixOf(object.parent) : new PIXI.Matrix();
       const transform = _multiplyMaskMatrices(_tileMaskStageMatrix(targetRT), parentToStage);
-      renderer.render(object, {
+      renderTexturePass(renderer, object, {
         renderTexture: targetRT,
         clear: false,
         transform,
@@ -816,11 +879,47 @@ function _captureUnrevealedUpperLevelCoverageRT(likeRT) {
     }
   }
   if (!rendered) {
-    clearTileMaskRenderTexture(coverageRT);
-    for (const object of objects) {
-      if (!object || object.destroyed) continue;
-      if (_renderUpperLevelSurfaceCoverageIntoRT(object, coverageRT)) rendered = true;
+    const renderIndividually = () => {
+      clearTileMaskRenderTexture(coverageRT);
+      rendered = false;
+      for (const object of objects) {
+        if (!object || object.destroyed) continue;
+        if (_renderUpperLevelSurfaceCoverageIntoRT(object, coverageRT)) rendered = true;
+      }
+    };
+    if (!_supportsLevelCoverBatchTarget(coverageRT)) {
+      renderIndividually();
+      return remember(rendered ? coverageRT : null);
     }
+    clearTileMaskRenderTexture(coverageRT);
+    let pending = [];
+    let retryIndividually = false;
+    const flush = () => {
+      if (!pending.length) return true;
+      if (!_renderLevelCoverProxies(coverageRT, pending, PIXI.BLEND_MODES.NORMAL, false)) return false;
+      pending = [];
+      rendered = true;
+      return true;
+    };
+    try {
+      for (const object of objects) {
+        if (!object || object.destroyed) continue;
+        if (_canRenderLevelCoverProxy(object, coverageRT)) {
+          pending.push(object);
+          continue;
+        }
+        if (!flush()) {
+          retryIndividually = true;
+          break;
+        }
+        if (_renderUpperLevelSurfaceCoverageIntoRT(object, coverageRT)) rendered = true;
+      }
+      if (!retryIndividually && !flush()) retryIndividually = true;
+    } catch (err) {
+      logger.debug("FXMaster:", err);
+      retryIndividually = true;
+    }
+    if (retryIndividually) renderIndividually();
   }
 
   return remember(rendered ? coverageRT : null);
@@ -849,7 +948,7 @@ function _eraseUnrevealedUpperLevelCoverageFromMask(outRT) {
   sprite.blendMode = PIXI.BLEND_MODES.ERASE;
 
   try {
-    canvas.app.renderer.render(sprite, { renderTexture: outRT, clear: false, skipUpdateTransform: false });
+    renderTexturePass(canvas.app.renderer, sprite, { renderTexture: outRT, clear: false, skipUpdateTransform: false });
   } catch (err) {
     logger.debug("FXMaster:", err);
   } finally {
@@ -996,7 +1095,7 @@ function _renderSceneAllowFilteredSprite(renderer, sprite, filter, target) {
     return;
   }
 
-  renderer.render(sprite, { renderTexture: target, clear: false });
+  renderTexturePass(renderer, sprite, { renderTexture: target, clear: false });
 }
 
 /**
@@ -1089,7 +1188,7 @@ function _clearSceneAllowOverlayRT(rt) {
 
   try {
     _sceneAllowOverlayClearGfx.clear();
-    renderer.render(_sceneAllowOverlayClearGfx, { renderTexture: rt, clear: true });
+    renderTexturePass(renderer, _sceneAllowOverlayClearGfx, { renderTexture: rt, clear: true });
     return true;
   } catch (err) {
     logger.debug("FXMaster:", err);
@@ -1143,7 +1242,7 @@ function _captureDisplayObjectsIntoSceneAllowRT(rt, objects, { forceAlpha = fals
       if (levelSurface) {
         _sceneAllowOverlayObjectScratchRT = _ensureScratchRTLike(_sceneAllowOverlayObjectScratchRT, rt);
         if (_sceneAllowOverlayObjectScratchRT && _clearSceneAllowOverlayRT(_sceneAllowOverlayObjectScratchRT)) {
-          renderer.render(object, {
+          renderTexturePass(renderer, object, {
             renderTexture: _sceneAllowOverlayObjectScratchRT,
             clear: false,
             skipUpdateTransform: true,
@@ -1155,7 +1254,7 @@ function _captureDisplayObjectsIntoSceneAllowRT(rt, objects, { forceAlpha = fals
         }
       }
 
-      renderer.render(object, {
+      renderTexturePass(renderer, object, {
         renderTexture: rt,
         clear: false,
         skipUpdateTransform: true,
@@ -1238,7 +1337,7 @@ function _renderBinaryRegionUnionMaskRT(targetRT, scratchRT, regions, stageMatri
       }
       _renderBinaryRegionMaskRT(scratchRT, region, stageMatrix);
       sprite.texture = scratchRT;
-      renderer.render(sprite, { renderTexture: targetRT, clear: !rendered });
+      renderTexturePass(renderer, sprite, { renderTexture: targetRT, clear: !rendered });
 
       rendered = true;
     }
@@ -1502,7 +1601,7 @@ function _capturePreserveShapesIntoSceneAllowRT(rt, shapes, stageMatrix) {
     gfx.endFill();
     if (!drew) return false;
 
-    renderer.render(gfx, { renderTexture: rt, clear: false, skipUpdateTransform: false });
+    renderTexturePass(renderer, gfx, { renderTexture: rt, clear: false, skipUpdateTransform: false });
     return true;
   } catch (err) {
     logger.debug("FXMaster:", err);
@@ -1634,7 +1733,7 @@ function _eraseSuppressedOverlayObjectsFromSceneAllowMask(sceneAllowRT, region, 
     sprite.alpha = 1;
     sprite.blendMode = PIXI.BLEND_MODES.ERASE;
 
-    renderer.render(sprite, { renderTexture: sceneAllowRT, clear: false });
+    renderTexturePass(renderer, sprite, { renderTexture: sceneAllowRT, clear: false });
     return true;
   } catch (err) {
     logger.debug("FXMaster:", err);
@@ -1644,34 +1743,6 @@ function _eraseSuppressedOverlayObjectsFromSceneAllowMask(sceneAllowRT, region, 
     sprite.blendMode = PIXI.BLEND_MODES.NORMAL;
     sprite.texture = PIXI.Texture.EMPTY;
   }
-}
-
-/**
- * Destroy a texture after the current render cycle has finished.
- *
- * Resolution or viewport changes can force a new render texture allocation while sprites and shader uniforms still reference the previous texture for the current frame. Deferring destruction avoids transient null `texture.orig` access during Sprite vertex calculation.
- *
- * @param {PIXI.Texture|PIXI.RenderTexture|null} texture
- * @returns {void}
- * @private
- */
-function _destroyTextureDeferred(texture) {
-  if (!texture || texture.destroyed) return;
-
-  const destroy = () => {
-    try {
-      if (!texture.destroyed) texture.destroy(true);
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-  };
-
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(() => requestAnimationFrame(destroy));
-    return;
-  }
-
-  setTimeout(destroy, 0);
 }
 
 /** @type {{ solids: PIXI.Graphics, holes: PIXI.Graphics }|null} */
@@ -1762,8 +1833,6 @@ function _getRegionMaskGeometry(region) {
   }
   return entry;
 }
-
-/** @type {PIXI.Point|null} */
 
 /** @type {{ bg: PIXI.Graphics, scene: PIXI.Graphics, solids: PIXI.Graphics, holes: PIXI.Graphics }|null} */
 let _sceneAllowMaskGfx = null;
@@ -1983,27 +2052,39 @@ function _worldBoundsIntersectsViewportForMask(bounds, padding = 8) {
   const y1 = Number(
     bounds.bottom ?? (Number.isFinite(Number(bounds.height)) ? y0 + Number(bounds.height) : Number.NaN),
   );
-  if (![x0, y0, x1, y1].every(Number.isFinite)) return true;
+  if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) return true;
 
   const matrix = snappedStageMatrix();
   if (!matrix) return true;
 
-  const points = [
-    matrix.apply(new PIXI.Point(x0, y0), new PIXI.Point()),
-    matrix.apply(new PIXI.Point(x1, y0), new PIXI.Point()),
-    matrix.apply(new PIXI.Point(x1, y1), new PIXI.Point()),
-    matrix.apply(new PIXI.Point(x0, y1), new PIXI.Point()),
-  ];
-  const xs = points.map((point) => Number(point.x)).filter(Number.isFinite);
-  const ys = points.map((point) => Number(point.y)).filter(Number.isFinite);
-  if (!xs.length || !ys.length) return true;
+  const input = new PIXI.Point();
+  const output = new PIXI.Point();
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (let corner = 0; corner < 4; corner++) {
+    input.set(corner === 0 || corner === 3 ? x0 : x1, corner < 2 ? y0 : y1);
+    const point = matrix.apply(input, output);
+    const x = Number(point.x);
+    const y = Number(point.y);
+    if (Number.isFinite(x)) {
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+    }
+    if (Number.isFinite(y)) {
+      minY = Math.min(minY, y);
+      maxY = Math.max(maxY, y);
+    }
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return true;
 
   return _cssBoundsIntersectsViewport(
     {
-      x: Math.min(...xs),
-      y: Math.min(...ys),
-      width: Math.max(...xs) - Math.min(...xs),
-      height: Math.max(...ys) - Math.min(...ys),
+      x: minX,
+      y: minY,
+      width: maxX - minX,
+      height: maxY - minY,
     },
     padding,
   );
@@ -2116,6 +2197,12 @@ function _acquireTileSprite(tex) {
   return spr;
 }
 
+/** Acquire reusable mask content without retaining any live visibility decision. */
+function _acquireTileSpriteContent(icon, texture) {
+  const content = (_tileSpriteContent ??= new TileSpriteContent());
+  return content.acquire(icon, texture, canvas?.scene, canvas?.primary);
+}
+
 /**
  * Flush pending token render state before token silhouette sampling.
  *
@@ -2208,7 +2295,7 @@ function _formatTokenCoverageSignature(values) {
 }
 
 /**
- * Reuse serialized token fields only when every freshly read input matches.
+ * Reuse compact token identities after comparing freshly read fields and the existing serialized precision.
  * @param {object|null} token
  * @param {Array<*>} values
  * @returns {string}
@@ -2227,18 +2314,19 @@ function _tokenCoverageSignature(token, values) {
         break;
       }
     }
-    if (matches) return cached.signature;
+    if (matches) return cached.key;
   }
 
   const signature = _formatTokenCoverageSignature(values);
+  const key = cached?.signature === signature ? cached.key : `token:${++_belowObjectCoverageSerial}`;
   if (cacheable) {
     const primitive = values.every(
       (value) => value === null || (typeof value !== "object" && typeof value !== "function"),
     );
-    if (primitive) _tokenCoverageSignatureCache.set(token, { values, signature });
+    if (primitive) _tokenCoverageSignatureCache.set(token, { values, signature, key });
     else _tokenCoverageSignatureCache.delete(token);
   }
-  return signature;
+  return key;
 }
 
 /**
@@ -2248,7 +2336,7 @@ function _tokenCoverageSignature(token, values) {
  * @returns {boolean}
  * @private
  */
-function _tokenComponentFieldsMatch(values, previous) {
+function _coverageComponentFieldsMatch(values, previous) {
   if (!previous || previous.length !== values.length) return false;
   for (let index = 0; index < values.length; index++) {
     const value = values[index];
@@ -2264,14 +2352,14 @@ function _tokenComponentFieldsMatch(values, previous) {
  * @returns {string}
  * @private
  */
-function _tokenTransformKey(mesh) {
+function _coverageTransformKey(mesh) {
   const matrix = stageLocalMatrixOf(mesh);
   const values = [matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty];
-  const cached = _tokenTransformKeyCache.get(mesh);
-  if (_tokenComponentFieldsMatch(values, cached?.values)) return cached.key;
+  const cached = _coverageTransformKeyCache.get(mesh);
+  if (_coverageComponentFieldsMatch(values, cached?.values)) return cached.key;
   const key = matrixCacheKey(matrix);
-  if (values.every((value) => typeof value === "number")) _tokenTransformKeyCache.set(mesh, { values, key });
-  else _tokenTransformKeyCache.delete(mesh);
+  if (values.every((value) => typeof value === "number")) _coverageTransformKeyCache.set(mesh, { values, key });
+  else _coverageTransformKeyCache.delete(mesh);
   return key;
 }
 
@@ -2303,7 +2391,7 @@ function _tokenTextureKey(texture) {
     (typeof texture === "object" || typeof texture === "function") &&
     values.every((value) => value === null || (typeof value !== "object" && typeof value !== "function"));
   const cached = _tokenTextureKeyCache.get(texture);
-  if (cacheable && _tokenComponentFieldsMatch(values, cached?.values)) return cached.key;
+  if (cacheable && _coverageComponentFieldsMatch(values, cached?.values)) return cached.key;
   const parts = values.slice(0, 5);
   for (let index = 5; index < values.length; ) {
     if (values[index++]) {
@@ -2320,12 +2408,13 @@ function _tokenTextureKey(texture) {
 /**
  * Build a compact signature for tokens that participate in below-token coverage.
  *
- * @param {{ includeOffscreen?: boolean, tileCoverageSignature?: string }} [opts]
+ * @param {{ includeOffscreen?: boolean, tileCoverageSignature?: string, animationState?: {frame:number|null} }} [opts] An animation state receives the ticker time represented by participating dynamic rings, or null.
  * @returns {string}
  */
 export function buildBelowTokenMaskCoverageSignature(opts = {}) {
   const includeOffscreen = opts.includeOffscreen === true;
   const parts = [];
+  let ringFrame = null;
   for (const token of collectBelowTokenMaskTokens()) {
     if (!token || token.destroyed) continue;
     if (!includeOffscreen && !_tokenIntersectsViewportForMask(token)) continue;
@@ -2336,7 +2425,7 @@ export function buildBelowTokenMaskCoverageSignature(opts = {}) {
     const mesh = token?.mesh ?? token;
     let transformKey = "";
     try {
-      transformKey = _tokenTransformKey(mesh);
+      transformKey = _coverageTransformKey(mesh);
     } catch (err) {
       logger.debug("FXMaster:", err);
     }
@@ -2362,7 +2451,11 @@ export function buildBelowTokenMaskCoverageSignature(opts = {}) {
       mesh?.zIndex ?? 0,
       mesh?._lastSortedIndex ?? 0,
     ];
-    const ringKey = token.hasDynamicRing ? `ring:${canvas?.app?.ticker?.lastTime ?? 0}` : "";
+    let ringKey = "";
+    if (token.hasDynamicRing) {
+      ringFrame = canvas?.app?.ticker?.lastTime ?? 0;
+      ringKey = `ring:${ringFrame}`;
+    }
     parts.push(`${_tokenCoverageSignature(token, fields)}:${ringKey}`);
   }
   if (parts.length) {
@@ -2371,8 +2464,12 @@ export function buildBelowTokenMaskCoverageSignature(opts = {}) {
   }
   const levelCovers = parts.length && getCanvasLevel() ? fxmGetPrimaryLevelTextureMeshes() : [];
   if (levelCovers.length) {
-    const state = getCanvasLiveLevelSurfaceState(canvas?.scene, { presynced: true, includeTransientFades: false });
-    parts.push(`level-covers:${state.key}`);
+    const state = getCanvasLiveLevelSurfaceState(canvas?.scene, {
+      presynced: true,
+      includeTransientFades: false,
+      cameraInvalidates: !includeOffscreen,
+    });
+    parts.push(`level-covers:${state.__fxmasterSignatureKey ?? state.key}`);
     for (const [index, cover] of levelCovers.entries()) {
       parts.push(
         [
@@ -2385,7 +2482,7 @@ export function buildBelowTokenMaskCoverageSignature(opts = {}) {
           cover?._lastSortedIndex,
           cover?.unoccludedAlpha,
           cover?.occludedAlpha,
-          cover?._occlusionState?.surface,
+          getRenderedOcclusionState(cover)?.surface,
         ].join(":"),
       );
     }
@@ -2393,6 +2490,7 @@ export function buildBelowTokenMaskCoverageSignature(opts = {}) {
       parts.push(`surface-camera:${matrixCacheKey(rawStageMatrix())}`);
     }
   }
+  if (opts.animationState) opts.animationState.frame = ringFrame;
   return parts.sort().join("|");
 }
 
@@ -2463,7 +2561,7 @@ function _formatTileCoverageSignature(values) {
 }
 
 /**
- * Reuse serialized tile fields only when every freshly read input matches.
+ * Reuse compact tile identities after comparing freshly read fields and the existing serialized precision.
  * @param {object|null} object
  * @param {Array<*>} values
  * @returns {string}
@@ -2483,19 +2581,23 @@ function _tileCoverageSignature(object, values) {
         break;
       }
     }
-    if (matches) return cached.signature;
+    if (matches) return cached.key;
   }
 
   const signature = _formatTileCoverageSignature(values);
+  const key = cached?.signature === signature ? cached.key : `tile:${++_belowObjectCoverageSerial}`;
   if (cacheable) {
     const primitive = values.every(
       (value) => value === null || (typeof value !== "object" && typeof value !== "function"),
     );
-    if (primitive) _tileCoverageSignatureCache.set(object, { values, signature });
+    if (primitive) _tileCoverageSignatureCache.set(object, { values, signature, key });
     else _tileCoverageSignatureCache.delete(object);
   }
-  return signature;
+  return key;
 }
+
+/** Force fresh coverage when rendered state cannot be validated. */
+let _unvalidatedTileCoverageRevision = 0;
 
 /**
  * Build a compact signature for visible tiles used by token and tile coverage masks.
@@ -2525,13 +2627,13 @@ export function buildBelowTileMaskCoverageSignature(opts = {}) {
     if (!tile) continue;
     hasSpatialCover ||= tileHasSpatialOcclusionMode(candidate);
 
-    const hoverFade = fxmGetPublicHoverFadeState(mesh, tile, candidate);
-    const occlusionState = mesh?._occlusionState ?? null;
+    const hoverFade = getRenderedHoverFadeState(mesh, tile, candidate);
+    const occlusionState = getRenderedOcclusionState(mesh);
+    if (!occlusionState) parts.push(`unvalidated:${++_unvalidatedTileCoverageRevision}`);
     const bounds = tile?.bounds ?? tile?.document?.bounds ?? null;
     let transformKey = "";
     try {
-      const matrix = stageLocalMatrixOf(mesh ?? tile);
-      transformKey = matrixCacheKey(matrix);
+      transformKey = _coverageTransformKey(mesh ?? tile);
     } catch (err) {
       logger.debug("FXMaster:", err);
     }
@@ -2610,6 +2712,7 @@ export function releaseTileSprites(sprites) {
   for (const spr of sprites) {
     if (!spr || spr.destroyed) continue;
     try {
+      if (_tileSpriteContent?.release(spr)) continue;
       spr.texture = PIXI.Texture.EMPTY;
       if (spr.parent) spr.parent.removeChild(spr);
     } catch (err) {
@@ -2748,13 +2851,15 @@ function _tileCandidateIsActiveOnCanvas(candidate) {
   const mesh = _getTileMaskCandidateMesh(candidate);
   if (!tile) return false;
 
-  const visible = typeof tile?.isVisible === "boolean" ? tile.isVisible : tile?.visible;
   const meshVisible = mesh?.visible;
   const renderable = mesh?.renderable;
   const worldAlpha = Number(mesh?.worldAlpha ?? mesh?.alpha ?? tile?.alpha ?? tile?.document?.alpha ?? 0);
-  if ((mesh ? meshVisible !== false && renderable !== false : visible !== false) && worldAlpha > 0.001) return true;
+  const visible = mesh
+    ? meshVisible !== false && renderable !== false
+    : (typeof tile?.isVisible === "boolean" ? tile.isVisible : tile?.visible) !== false;
+  if (visible && worldAlpha > 0.001) return true;
 
-  const hoverFadeState = fxmGetPublicHoverFadeState(mesh, tile);
+  const hoverFadeState = getRenderedHoverFadeState(mesh, tile);
   if (hoverFadeState?.faded) return true;
 
   const fadeOcclusion = getTileFadeOcclusionAmount(candidate);
@@ -2856,25 +2961,11 @@ export function tileRestrictsWeatherForMask(candidate, kind = "weather") {
 function getTileOcclusionAlpha(candidate) {
   const tile = _getTileMaskCandidateTile(candidate);
   const mesh = _getTileMaskCandidateMesh(candidate);
-  const candidates = [
-    mesh?.occludedAlpha,
-    mesh?.shader?.uniforms?.occludedAlpha,
-    mesh?.occlusionFilter?.uniforms?.occludedAlpha,
-    mesh?.filters?.find?.((f) => Number.isFinite(f?.uniforms?.occludedAlpha))?.uniforms?.occludedAlpha,
-    mesh?.shader?.uniforms?.alphaOcclusion,
-    mesh?.occlusionFilter?.uniforms?.alphaOcclusion,
-    mesh?.filters?.find?.((f) => Number.isFinite(f?.uniforms?.alphaOcclusion))?.uniforms?.alphaOcclusion,
-    tile?.document?.occlusion?.alpha,
-    tile?.document?.occludedAlpha,
-    tile?.occludedAlpha,
-  ];
-
-  for (const valueCandidate of candidates) {
-    const value = Number(valueCandidate);
-    if (Number.isFinite(value)) return Math.max(0, Math.min(1, value));
-  }
-
-  return 1;
+  const renderedAlpha = mesh?.occludedAlpha;
+  const configuredAlpha = tile?.document?.occlusion?.alpha;
+  let value = Number(renderedAlpha);
+  if (!Number.isFinite(value)) value = Number(configuredAlpha);
+  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
 }
 
 /**
@@ -2888,17 +2979,8 @@ function getTileOcclusionAlpha(candidate) {
 function getTileUnoccludedAlpha(candidate) {
   const tile = _getTileMaskCandidateTile(candidate);
   const mesh = _getTileMaskCandidateMesh(candidate);
-  const candidates = [
-    mesh?.unoccludedAlpha,
-    mesh?.shader?.uniforms?.unoccludedAlpha,
-    mesh?.occlusionFilter?.uniforms?.unoccludedAlpha,
-    mesh?.filters?.find?.((f) => Number.isFinite(f?.uniforms?.unoccludedAlpha))?.uniforms?.unoccludedAlpha,
-  ];
-
-  for (const valueCandidate of candidates) {
-    const value = Number(valueCandidate);
-    if (Number.isFinite(value)) return Math.max(0, Math.min(1, value));
-  }
+  const value = Number(mesh?.unoccludedAlpha);
+  if (Number.isFinite(value)) return Math.max(0, Math.min(1, value));
 
   let alpha = fxmGetPlaceableTargetAlphaCompat(tile);
   if (!Number.isFinite(alpha)) {
@@ -2911,7 +2993,7 @@ function getTileUnoccludedAlpha(candidate) {
 /**
  * Resolve the current full-tile fade or hover occlusion amount.
  *
- * Foundry V13 and V14 store the rendered fade amount on the primary mesh occlusion state. Public and shader-level fields remain compatibility fallbacks.
+ * Rendered fade channels and hover animation are read through the audited adapter.
  *
  * @param {{ tile?: Tile|null, mesh?: PIXI.DisplayObject|null }|Tile|null|undefined} candidate
  * @returns {number|null}
@@ -2919,23 +3001,13 @@ function getTileUnoccludedAlpha(candidate) {
 function getTileFadeOcclusionAmount(candidate) {
   const tile = _getTileMaskCandidateTile(candidate);
   const mesh = _getTileMaskCandidateMesh(candidate);
-  const hoverFadeState = fxmGetPublicHoverFadeState(mesh, tile, candidate);
-  const candidates = [
-    mesh?._occlusionState?.fade,
-    hoverFadeState?.occlusion,
-    mesh?.fadeOcclusion,
-    mesh?.shader?.uniforms?.fadeOcclusion,
-    mesh?.occlusionFilter?.uniforms?.fadeOcclusion,
-    mesh?.filters?.find?.((f) => Number.isFinite(f?.uniforms?.fadeOcclusion))?.uniforms?.fadeOcclusion,
-  ];
-
-  let amount = null;
-  for (const valueCandidate of candidates) {
-    const value = Number(valueCandidate);
-    if (!Number.isFinite(value)) continue;
-    amount = Math.max(amount ?? 0, Math.max(0, Math.min(1, value)));
-  }
-
+  const hoverFadeState = getRenderedHoverFadeState(mesh, tile, candidate);
+  const renderedFade = getRenderedOcclusionState(mesh)?.fade;
+  const hoveredFade = hoverFadeState?.occlusion;
+  const fade = Number(renderedFade);
+  let amount = Number.isFinite(fade) ? Math.max(0, Math.min(1, fade)) : null;
+  const hover = Number(hoveredFade);
+  if (Number.isFinite(hover)) amount = Math.max(amount ?? 0, Math.max(0, Math.min(1, hover)));
   return amount;
 }
 
@@ -2960,7 +3032,7 @@ function applyTileHoverFadeAlpha(candidate, alpha) {
 /**
  * Return the current visual alpha of a tile for mask composition.
  *
- * The result follows the live tile fade state so below-tiles effects can appear when a non-restricting overhead tile is hovered or otherwise revealed.
+ * The result follows the live tile fade state so below-tiles effects can appear when an overhead tile is hovered or otherwise revealed.
  *
  * @param {{ tile?: Tile|null, mesh?: PIXI.DisplayObject|null }|Tile|null|undefined} candidate
  * @returns {number}
@@ -2972,11 +3044,11 @@ function getTileVisibleMaskAlpha(candidate) {
   const mesh = _getTileMaskCandidateMesh(candidate);
   let alpha = applyTileHoverFadeAlpha(candidate, getTileUnoccludedAlpha(candidate));
 
-  const liveVisualAlpha = [mesh?.worldAlpha, mesh?.alpha, tile?.worldAlpha, tile?.alpha]
-    .map((value) => Number(value))
-    .filter(Number.isFinite)
-    .map((value) => Math.max(0, Math.min(1, value)))
-    .reduce((min, value) => Math.min(min, value), Number.POSITIVE_INFINITY);
+  let liveVisualAlpha = Number.POSITIVE_INFINITY;
+  for (const raw of [mesh?.worldAlpha, mesh?.alpha, tile?.worldAlpha, tile?.alpha]) {
+    const value = Number(raw);
+    if (Number.isFinite(value)) liveVisualAlpha = Math.min(liveVisualAlpha, Math.max(0, Math.min(1, value)));
+  }
 
   if (Number.isFinite(liveVisualAlpha)) {
     alpha = Number.isFinite(alpha) ? Math.min(alpha, liveVisualAlpha) : liveVisualAlpha;
@@ -2986,35 +3058,35 @@ function getTileVisibleMaskAlpha(candidate) {
     alpha = Number(mesh?.worldAlpha ?? mesh?.alpha ?? tile?.worldAlpha ?? tile?.alpha ?? tile?.document?.alpha ?? 1);
   }
 
-  const visible = typeof tile?.isVisible === "boolean" ? tile.isVisible : tile?.visible;
   const renderable = mesh?.renderable;
   const meshVisible = mesh?.visible;
   alpha = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 0));
 
   if (mesh) {
     if (meshVisible === false || renderable === false) return 0;
-  } else if (visible === false) return 0;
+  } else {
+    const visible = typeof tile?.isVisible === "boolean" ? tile.isVisible : tile?.visible;
+    if (visible === false) return 0;
+  }
   return alpha > 0.001 ? alpha : 0;
 }
 
 /**
  * Return the alpha contribution a tile should make to a tile-suppression mask.
  *
- * Restricts Weather tiles remain fully suppressive even while hovered or revealed. Non-restricting tiles follow their current visual alpha.
+ * Tile restrictions use separate ordered masks, so below-tile coverage follows the live visual alpha.
  *
  * @param {{ tile?: Tile|null, mesh?: PIXI.DisplayObject|null }|Tile|null|undefined} candidate
  * @returns {number}
  */
-function getTileSuppressionMaskAlpha(candidate, { restrictionKind = "weather" } = {}) {
-  if (!tileIsEligibleForMask(candidate)) return 0;
-  if (tileRestrictsWeatherForMask(candidate, restrictionKind)) return 1;
+function getTileSuppressionMaskAlpha(candidate) {
   return getTileVisibleMaskAlpha(candidate);
 }
 
 /**
  * Return the alpha contribution a tile should make to a reveal mask for Restricts Weather handling.
  *
- * The returned alpha tracks the amount of the tile that has faded away. This is used when a filter normally renders on top of tiles, but transparent portions of a Restricts Weather tile must still suppress the filter from appearing behind it.
+ * The returned alpha tracks the amount of the tile that has faded away. Effects above tiles remain visible over opaque artwork, while revealed portions of a restricting tile suppress effects behind it.
  *
  * @param {{ tile?: Tile|null, mesh?: PIXI.DisplayObject|null }|Tile|null|undefined} candidate
  * @returns {number}
@@ -3085,24 +3157,6 @@ function tileHasSpatialOcclusionMode(candidate) {
   );
 }
 
-function tileHasSpatialOcclusionReveal(candidate) {
-  if (!tileHasSpatialOcclusionMode(candidate)) return false;
-
-  const tile = _getTileMaskCandidateTile(candidate);
-  const mesh = _getTileMaskCandidateMesh(candidate);
-  if (tile?.occluded === true || mesh?.occluded === true) return true;
-
-  const occluded = canvas?.masks?.occlusion?.occluded;
-  if (typeof occluded?.has === "function") {
-    try {
-      if (mesh && occluded.has(mesh)) return true;
-      if (tile && occluded.has(tile)) return true;
-    } catch {}
-  }
-
-  return _tileIsExplicitlyRevealedByControlledToken(tile);
-}
-
 function tileHasRadialOcclusionMode(candidate) {
   const tile = _getTileMaskCandidateTile(candidate);
   const modes = getTileOcclusionModes(tile?.document ?? tile ?? null);
@@ -3121,18 +3175,166 @@ function tileRestrictsAnyMaskKind(candidate, kind) {
   return tileRestrictsWeatherForMask(candidate, kind);
 }
 
+/** Retain weak handles to later positive candidates for fresh restriction checks. */
+const NATIVE_RADIAL_TILE_WITNESS_MIN_INDEX = 32;
+const _nativeRadialTileRestrictionWitnesses = new WeakMap();
+let _nativeRadialTileRestrictionWitnessesRecorded = false;
+
+/**
+ * Validate current membership, ownership, restrictions and eligibility for a prior positive candidate.
+ * @param {PIXI.DisplayObject} mesh
+ * @param {Array<object>} objects
+ * @param {Function} Mesh
+ * @param {Function} Tile
+ * @param {string} kind
+ * @param {boolean} includeOffscreen
+ * @returns {boolean}
+ * @private
+ */
+function validateNativeRadialTileRestrictionWitness(mesh, objects, Mesh, Tile, kind, includeOffscreen) {
+  if (!mesh || !Array.prototype.includes.call(objects, mesh) || !fxmPrimaryCanvasObjectIsLive(mesh)) return false;
+  const tile = _resolveTilePlaceable(mesh);
+  if (mesh.constructor !== Mesh || tile?.constructor !== Tile || tile.document?.documentName !== "Tile") return false;
+  const candidate = { tile, mesh };
+  return (
+    tileHasRadialOcclusionMode(candidate) &&
+    tileRestrictsAnyMaskKind(candidate, kind) &&
+    (includeOffscreen === true || _tileCandidateIntersectsViewportForMask(candidate)) &&
+    tileIsEligibleForMask(candidate)
+  );
+}
+
+/**
+ * Recheck a remembered candidate using the current native registry and eligibility inputs.
+ * @param {string} kind
+ * @param {boolean} includeOffscreen
+ * @returns {boolean}
+ * @private
+ */
+function hasValidatedNativeRadialTileRestrictionWitness(kind, includeOffscreen) {
+  const primary = canvas?.primary;
+  const witnesses = _nativeRadialTileRestrictionWitnesses.get(primary);
+  const witness = witnesses?.get(kind);
+  if (!witness) return false;
+  try {
+    const types = globalThis.foundry?.canvas;
+    const Group = types?.groups?.PrimaryCanvasGroup;
+    const Mesh = types?.primary?.PrimarySpriteMesh;
+    const Tile = types?.placeables?.Tile;
+    const objects = Object.getOwnPropertyDescriptor(primary, "objects")?.value;
+    if (
+      Group &&
+      Mesh &&
+      Tile &&
+      primary.constructor === Group &&
+      !primary.destroyed &&
+      Array.isArray(objects) &&
+      Object.getPrototypeOf(objects) === Array.prototype &&
+      !Object.hasOwn(objects, Symbol.iterator) &&
+      !Object.hasOwn(objects, "filter") &&
+      !Object.hasOwn(objects, "constructor") &&
+      validateNativeRadialTileRestrictionWitness(witness.deref(), objects, Mesh, Tile, kind, includeOffscreen)
+    )
+      return true;
+  } catch {}
+  witnesses.delete(kind);
+  return false;
+}
+
+/**
+ * Remember later positive candidates without retaining negative query results.
+ * @param {object} primary
+ * @param {Array<object>} objects
+ * @param {{tile: Tile, mesh: PIXI.DisplayObject}} candidate
+ * @param {string} kind
+ * @returns {boolean}
+ * @private
+ */
+function rememberNativeRadialTileRestrictionWitness(primary, objects, candidate, kind) {
+  if (
+    typeof WeakRef === "function" &&
+    (kind === "all" || kind === "weather" || kind === "particles" || kind === "filters") &&
+    Array.prototype.indexOf.call(objects, candidate.mesh) >= NATIVE_RADIAL_TILE_WITNESS_MIN_INDEX
+  ) {
+    let witnesses = _nativeRadialTileRestrictionWitnesses.get(primary);
+    if (!witnesses) _nativeRadialTileRestrictionWitnesses.set(primary, (witnesses = new Map()));
+    witnesses.set(kind, new WeakRef(candidate.mesh));
+    _nativeRadialTileRestrictionWitnessesRecorded = true;
+  }
+  return true;
+}
+
+/**
+ * Inspect current native Tile restrictions, revalidating a prior positive candidate before a full scan. Return null when compatibility discovery is required.
+ * @param {string} kind
+ * @param {boolean} includeOffscreen
+ * @returns {boolean|null}
+ * @private
+ */
+function getNativeRadialTileRestrictionPresence(kind, includeOffscreen) {
+  try {
+    const primary = canvas?.primary;
+    const types = globalThis.foundry?.canvas;
+    const Group = types?.groups?.PrimaryCanvasGroup;
+    const Mesh = types?.primary?.PrimarySpriteMesh;
+    const Tile = types?.placeables?.Tile;
+    if (!Group || !Mesh || !Tile || primary?.constructor !== Group || primary.destroyed) return null;
+
+    const objects = Object.getOwnPropertyDescriptor(primary, "objects")?.value;
+    if (
+      !Array.isArray(objects) ||
+      Object.getPrototypeOf(objects) !== Array.prototype ||
+      Object.hasOwn(objects, Symbol.iterator) ||
+      Object.hasOwn(objects, "filter") ||
+      Object.hasOwn(objects, "constructor")
+    )
+      return null;
+
+    const candidate = { tile: null, mesh: null };
+    let foundTile = false;
+    for (const mesh of objects) {
+      if (!fxmPrimaryCanvasObjectIsLive(mesh)) continue;
+      const tile = _resolveTilePlaceable(mesh);
+      if (!tile) continue;
+      if (mesh.constructor !== Mesh || tile.constructor !== Tile || tile.document?.documentName !== "Tile") return null;
+      foundTile = true;
+      candidate.tile = tile;
+      candidate.mesh = mesh;
+      if (!tileHasRadialOcclusionMode(candidate) || !tileRestrictsAnyMaskKind(candidate, kind)) continue;
+      if (includeOffscreen !== true && !_tileCandidateIntersectsViewportForMask(candidate)) continue;
+      if (tileIsEligibleForMask(candidate))
+        return rememberNativeRadialTileRestrictionWitness(primary, objects, candidate, kind);
+    }
+    return foundTile ? false : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Return whether radial weather restriction requires camera-synchronized masks.
+ *
+ * Check document restrictions and radial mode before sampling live eligibility and viewport coverage.
+ *
  * @param {"particles"|"filters"|"weather"|"all"} [kind="weather"]
  * @param {{ includeOffscreen?: boolean }} [options]
  * @returns {boolean}
  */
 export function hasActiveRadialRestrictWeatherTilesForMask(kind = "weather", { includeOffscreen = true } = {}) {
   if (!foundryGenerationAtLeast14()) return false;
+  if (
+    _nativeRadialTileRestrictionWitnessesRecorded &&
+    hasValidatedNativeRadialTileRestrictionWitness(kind, includeOffscreen)
+  )
+    return true;
+  const nativePresence = getNativeRadialTileRestrictionPresence(kind, includeOffscreen);
+  if (nativePresence !== null) return nativePresence;
 
-  for (const candidate of getTileMaskCandidates({ includeOffscreen })) {
+  for (const candidate of _getPrimaryTileMaskCandidates()) {
+    if (!tileHasRadialOcclusionMode(candidate)) continue;
     if (!tileRestrictsAnyMaskKind(candidate, kind)) continue;
-    if (tileHasRadialOcclusionMode(candidate)) return true;
+    if (includeOffscreen !== true && !_tileCandidateIntersectsViewportForMask(candidate)) continue;
+    if (tileIsEligibleForMask(candidate)) return true;
   }
 
   return false;
@@ -3191,16 +3393,6 @@ function tileHasNonRadialSpatialOcclusionMode(candidate) {
   const modes = getTileOcclusionModes(tile?.document ?? tile ?? null);
   const M = CONST?.OCCLUSION_MODES ?? CONST?.TILE_OCCLUSION_MODES ?? {};
   return tileOcclusionModesInclude(modes, M.SURFACE) || tileOcclusionModesInclude(modes, M.VISION);
-}
-
-function tileHasNonRadialSpatialOcclusionReveal(candidate) {
-  return tileHasSpatialOcclusionReveal(candidate) && tileHasNonRadialSpatialOcclusionMode(candidate);
-}
-
-function getTileRadialRevealMaskAlpha(candidate) {
-  const visibleAlpha = getTileUnoccludedAlpha(candidate) * getTileOcclusionAlpha(candidate);
-  const alpha = 1 - Math.max(0, Math.min(1, Number.isFinite(visibleAlpha) ? visibleAlpha : 1));
-  return alpha > 0.001 ? alpha : 0;
 }
 
 /**
@@ -3325,24 +3517,30 @@ function collectRadialOcclusionTokensForTile(candidate, occludableTokens = colle
  *
  * All eligible tiles participate by default. `includeBackground` is retained for API compatibility.
  *
- * @param {{ includeBackground?: boolean, shouldIncludeTile?: (t: Tile) => boolean, includeOffscreen?: boolean }} [opts]
+ * @param {{ includeBackground?: boolean, shouldIncludeTile?: (t: Tile) => boolean, includeOffscreen?: boolean, tileIds?: Set<string>|null }} [opts]
  * @returns {Array<{ tile: Tile, mesh: PIXI.DisplayObject|null }>}
  */
 function getTileMaskCandidates(opts = {}) {
   const candidates = _getPrimaryTileMaskCandidates();
   const shouldInclude = typeof opts.shouldIncludeTile === "function" ? opts.shouldIncludeTile : null;
+  const tileIds = opts.tileIds instanceof Set ? opts.tileIds : null;
   void opts.includeBackground;
   const includeOffscreen = opts.includeOffscreen === true;
   return candidates.filter((candidate) => {
+    let tile = null;
+    if (tileIds) {
+      tile = _getTileMaskCandidateTile(candidate);
+      if (!tileIds.has(tile?.document?.id ?? tile?.id)) return false;
+    }
     if (!includeOffscreen && !_tileCandidateIntersectsViewportForMask(candidate)) return false;
-    const tile = _getTileMaskCandidateTile(candidate);
+    tile ??= _getTileMaskCandidateTile(candidate);
     if (!tileIsEligibleForMask(candidate)) return false;
     return !shouldInclude || !!shouldInclude(tile);
   });
 }
 
 /**
- * Select live tile candidates for immediate restriction and signature checks. A selection expires before source synchronization, rendering, or a later refresh.
+ * Select live tile candidates for synchronous restriction, signature and initial tile-paint work. A selection expires before source synchronization, an earlier render or a later refresh.
  * @param {{ includeOffscreen?: boolean }} [options]
  * @returns {{ includeOffscreen:boolean, candidates:Array<{tile:Tile, mesh:PIXI.DisplayObject|null}> }}
  */
@@ -3363,7 +3561,7 @@ function clearTileMaskRenderTexture(outRT) {
   const cont = (_tmpTileMaskClearContainer ??= new PIXI.Container());
   try {
     cont.removeChildren();
-    r.render(cont, { renderTexture: outRT, clear: true, skipUpdateTransform: false });
+    renderTexturePass(r, cont, { renderTexture: outRT, clear: true, skipUpdateTransform: false });
   } catch (err) {
     logger.debug("FXMaster:", err);
   }
@@ -3382,47 +3580,38 @@ function _tileMaskStageMatrix(outRT = null) {
  * @returns {boolean}
  */
 function renderTileSpritesIntoRT(outRT, sprites, { clear = true, blendMode = PIXI.BLEND_MODES.NORMAL } = {}) {
-  const r = canvas?.app?.renderer;
-  if (!r || !outRT) return false;
-
-  const cont = (_tmpTileMaskSpriteContainer ??= new PIXI.Container());
+  let container;
   try {
-    cont.removeChildren();
-  } catch (err) {
-    logger.debug("FXMaster:", err);
+    const renderer = canvas?.app?.renderer;
+    if (!renderer || !outRT) return false;
+    container = _tmpTileMaskSpriteContainer ??= new PIXI.Container();
+    container.removeChildren();
+    container.transform.setFromMatrix(_tileMaskStageMatrix(outRT));
+    container.roundPixels = false;
+    for (const sprite of sprites ?? []) {
+      if (!sprite) continue;
+      sprite.blendMode = blendMode;
+      sprite.roundPixels = false;
+      container.addChild(sprite);
+    }
+    if (!container.children.length) {
+      if (clear) clearTileMaskRenderTexture(outRT);
+      return false;
+    }
+    try {
+      renderTexturePass(renderer, container, { renderTexture: outRT, clear, skipUpdateTransform: false });
+      return true;
+    } catch (error) {
+      logger.debug("FXMaster:", error);
+      return false;
+    }
+  } finally {
+    try {
+      container?.removeChildren();
+    } finally {
+      releaseTileSprites(sprites ?? []);
+    }
   }
-  cont.transform.setFromMatrix(_tileMaskStageMatrix(outRT));
-  cont.roundPixels = false;
-
-  for (const s of sprites ?? []) {
-    if (!s) continue;
-    s.blendMode = blendMode;
-    s.roundPixels = false;
-    cont.addChild(s);
-  }
-
-  if (!cont.children.length) {
-    if (clear) clearTileMaskRenderTexture(outRT);
-    return false;
-  }
-
-  let rendered = false;
-  try {
-    r.render(cont, { renderTexture: outRT, clear, skipUpdateTransform: false });
-    rendered = true;
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-  }
-
-  const poolable = [];
-  for (const child of cont.children) poolable.push(child);
-  try {
-    cont.removeChildren();
-    releaseTileSprites(poolable);
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-  }
-  return rendered;
 }
 
 function renderRadialOcclusionShapesIntoRT(
@@ -3473,7 +3662,7 @@ function renderRadialOcclusionShapesIntoRT(
 
   let rendered = false;
   try {
-    r.render(cont, { renderTexture: outRT, clear, skipUpdateTransform: false });
+    renderTexturePass(r, cont, { renderTexture: outRT, clear, skipUpdateTransform: false });
     rendered = true;
   } catch (err) {
     logger.debug("FXMaster:", err);
@@ -3491,17 +3680,29 @@ function renderRadialOcclusionShapesIntoRT(
 }
 
 /**
- * Render radial tile visibility directly in destination mask coordinates.
+ * Render radial tile visibility directly in destination mask coordinates. Consecutive tiles without radial cuts share a sprite submission. Cut tiles retain individual scratch passes and draw order.
  * @param {PIXI.RenderTexture} outRT
  * @param {Array<{ tile: Tile, mesh: PIXI.DisplayObject|null }>} candidates
- * @param {{ clear?: boolean, restrictionKind?: "particles"|"filters"|"weather" }} [options]
+ * @param {{ clear?: boolean, restrictionKind?: "particles"|"filters"|"weather", batchUnoccludedRadial?: boolean }} [options]
  * @returns {boolean}
  */
-function renderRadialVisibleTilesIntoRT(outRT, candidates, { clear = true, restrictionKind = "weather" } = {}) {
+function renderRadialVisibleTilesIntoRT(
+  outRT,
+  candidates,
+  { clear = true, restrictionKind = "weather", batchUnoccludedRadial = false } = {},
+) {
   const renderer = canvas?.app?.renderer;
   if (!renderer || !outRT || !Array.isArray(candidates) || !candidates.length) {
     if (clear) clearTileMaskRenderTexture(outRT);
     return false;
+  }
+
+  const occludableTokens = collectTileRadialOcclusionTokens();
+  if (batchUnoccludedRadial && !occludableTokens.length) {
+    const sprites = collectTileAlphaSpritesFromCandidates(candidates, { mode: "visible", restrictionKind });
+    const rendered = sprites.length > 0 && renderTileSpritesIntoRT(outRT, sprites, { clear });
+    if (!rendered && clear) clearTileMaskRenderTexture(outRT);
+    return rendered;
   }
 
   _tmpTileRadialVisibleRT = _ensureScratchRTLike(_tmpTileRadialVisibleRT, outRT);
@@ -3512,8 +3713,14 @@ function renderRadialVisibleTilesIntoRT(outRT, candidates, { clear = true, restr
   }
 
   const sprite = (_tmpTileRadialVisibleSprite ??= new PIXI.Sprite(PIXI.Texture.EMPTY));
-  const occludableTokens = collectTileRadialOcclusionTokens();
   let rendered = false;
+  let pendingSprites = [];
+  const flushPendingSprites = () => {
+    if (!pendingSprites.length) return;
+    const sprites = pendingSprites;
+    pendingSprites = [];
+    rendered = renderTileSpritesIntoRT(outRT, sprites, { clear: clear && !rendered }) || rendered;
+  };
 
   for (const candidate of candidates) {
     const tileSprites = collectTileAlphaSpritesFromCandidates([candidate], {
@@ -3524,13 +3731,11 @@ function renderRadialVisibleTilesIntoRT(outRT, candidates, { clear = true, restr
     const circles = revealAlpha > 0.001 ? collectRadialOcclusionTokensForTile(candidate, occludableTokens) : [];
 
     if (!circles.length) {
-      rendered =
-        renderTileSpritesIntoRT(outRT, tileSprites, {
-          clear: clear && !rendered,
-        }) || rendered;
+      pendingSprites.push(...tileSprites);
       continue;
     }
 
+    flushPendingSprites();
     if (!renderTileSpritesIntoRT(tileRT, tileSprites, { clear: true })) continue;
     renderRadialOcclusionShapesIntoRT(tileRT, circles, {
       clear: false,
@@ -3547,7 +3752,7 @@ function renderRadialVisibleTilesIntoRT(outRT, candidates, { clear = true, restr
       sprite.scale.set(1, 1);
       sprite.rotation = 0;
       sprite.roundPixels = false;
-      renderer.render(sprite, {
+      renderTexturePass(renderer, sprite, {
         renderTexture: outRT,
         clear: clear && !rendered,
         skipUpdateTransform: false,
@@ -3560,101 +3765,58 @@ function renderRadialVisibleTilesIntoRT(outRT, candidates, { clear = true, restr
     }
   }
 
+  flushPendingSprites();
   if (!rendered && clear) clearTileMaskRenderTexture(outRT);
   return rendered;
 }
 
-function getTileRadialRevealIntersectionFilter() {
-  if (_tmpTileRadialRevealFilter && !_tmpTileRadialRevealFilter.destroyed) return _tmpTileRadialRevealFilter;
+/**
+ * Render only the artwork coverage exposed by live Tile fading or spatial occlusion.
+ * @param {PIXI.RenderTexture} outRT
+ * @param {PIXI.RenderTexture} solidRT
+ * @param {PIXI.RenderTexture} visibleRT
+ * @returns {boolean}
+ */
+function renderTileWeatherRevealDifference(outRT, solidRT, visibleRT) {
+  const renderer = canvas?.app?.renderer;
+  if (!renderer || !solidRT || !visibleRT) return false;
+  const uniforms = {
+    occlusionSampler: visibleRT,
+    occlusionElevation: 1,
+    unoccludedAlpha: 1,
+    occludedAlpha: 0,
+    maskUvToScreenUv: TILE_WEATHER_REVEAL_UV_MATRIX,
+  };
+  const pass = (_tmpTileWeatherRevealPass ??= new SurfaceCoveragePass(TILE_WEATHER_REVEAL_FRAGMENT));
+  if (pass.render(renderer, solidRT, outRT, uniforms, outRT.resolution, true)) return true;
 
+  const sprite = (_tmpTileWeatherRevealSprite ??= new PIXI.Sprite(PIXI.Texture.EMPTY));
   try {
-    _tmpTileRadialRevealFilter = new PIXI.Filter(
-      undefined,
-      `
-      varying vec2 vTextureCoord;
-      uniform sampler2D uSampler;
-      uniform sampler2D clipSampler;
-      void main() {
-        float tileA = texture2D(uSampler, vTextureCoord).a;
-        float clipA = texture2D(clipSampler, vTextureCoord).a;
-        float a = tileA * clipA;
-        gl_FragColor = vec4(a, a, a, a);
-      }
-    `,
-      {
-        clipSampler: PIXI.Texture.EMPTY,
-      },
-    );
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-    _tmpTileRadialRevealFilter = null;
-  }
-
-  return _tmpTileRadialRevealFilter;
-}
-
-function renderRadialTileRevealsIntoRT(
-  outRT,
-  candidates,
-  { clear = true, blendMode = PIXI.BLEND_MODES.NORMAL, restrictionKind = "weather" } = {},
-) {
-  const r = canvas?.app?.renderer;
-  if (!r || !outRT || !Array.isArray(candidates) || !candidates.length) {
-    if (clear) clearTileMaskRenderTexture(outRT);
+    const filter = (_tmpTileWeatherRevealFilter ??= new PIXI.Filter(undefined, TILE_WEATHER_REVEAL_FILTER_FRAGMENT, {
+      occlusionSampler: PIXI.Texture.EMPTY,
+      viewSize: new Float32Array(2),
+    }));
+    sprite.texture = solidRT;
+    sprite.anchor.set(0, 0);
+    sprite.position.set(0, 0);
+    sprite.scale.set(1, 1);
+    sprite.blendMode = PIXI.BLEND_MODES.NORMAL;
+    sprite.filters = [filter];
+    filter.resolution = outRT.resolution;
+    filter.uniforms.occlusionSampler = visibleRT;
+    filter.uniforms.viewSize[0] = outRT.width;
+    filter.uniforms.viewSize[1] = outRT.height;
+    renderTexturePass(renderer, sprite, { renderTexture: outRT, clear: true, skipUpdateTransform: false });
+    return true;
+  } catch (error) {
+    logger.debug("FXMaster:", error);
+    clearTileMaskRenderTexture(outRT);
     return false;
+  } finally {
+    sprite.filters = null;
+    sprite.texture = PIXI.Texture.EMPTY;
+    if (_tmpTileWeatherRevealFilter) _tmpTileWeatherRevealFilter.uniforms.occlusionSampler = PIXI.Texture.EMPTY;
   }
-
-  _tmpTileRadialRevealTileRT = _ensureScratchRTLike(_tmpTileRadialRevealTileRT, outRT);
-  _tmpTileRadialRevealShapeRT = _ensureScratchRTLike(_tmpTileRadialRevealShapeRT, outRT);
-  const tileRT = _tmpTileRadialRevealTileRT;
-  const shapeRT = _tmpTileRadialRevealShapeRT;
-  const filter = getTileRadialRevealIntersectionFilter();
-  if (!tileRT || !shapeRT || !filter) {
-    if (clear) clearTileMaskRenderTexture(outRT);
-    return false;
-  }
-
-  const sprite = (_tmpTileRadialRevealSprite ??= new PIXI.Sprite(PIXI.Texture.EMPTY));
-  const occludableTokens = collectTileRadialOcclusionTokens();
-  let rendered = false;
-
-  for (const candidate of candidates) {
-    const alpha = getTileRadialRevealMaskAlpha(candidate);
-    if (!(alpha > 0.001)) continue;
-
-    const circles = collectRadialOcclusionTokensForTile(candidate, occludableTokens);
-    if (!circles.length) continue;
-
-    const tileSprites = collectTileAlphaSpritesFromCandidates([candidate], {
-      mode: "solid",
-      restrictionKind,
-    });
-    for (const tileSprite of tileSprites) tileSprite.alpha *= alpha;
-
-    if (!renderTileSpritesIntoRT(tileRT, tileSprites, { clear: true })) continue;
-    if (!renderRadialOcclusionShapesIntoRT(shapeRT, circles, { clear: true })) continue;
-
-    try {
-      sprite.texture = tileRT;
-      sprite.blendMode = blendMode;
-      sprite.filters = [filter];
-      filter.uniforms.clipSampler = shapeRT;
-      r.render(sprite, {
-        renderTexture: outRT,
-        clear: clear && !rendered,
-        skipUpdateTransform: false,
-      });
-      rendered = true;
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    } finally {
-      sprite.filters = null;
-      sprite.texture = PIXI.Texture.EMPTY;
-    }
-  }
-
-  if (!rendered && clear) clearTileMaskRenderTexture(outRT);
-  return rendered;
 }
 
 /**
@@ -3664,23 +3826,20 @@ function renderRadialTileRevealsIntoRT(
  * @returns {boolean}
  */
 function tileCandidateHasRenderableLiveMesh(candidate) {
-  const tile = _getTileMaskCandidateTile(candidate);
   const mesh = _getTileMaskCandidateMesh(candidate);
   const tex = mesh?.texture;
   if (!mesh || mesh.destroyed || !tex?.baseTexture?.valid) return false;
 
-  const visible = typeof tile?.isVisible === "boolean" ? tile.isVisible : tile?.visible;
   const renderable = mesh?.renderable;
   const meshVisible = mesh?.visible;
   if (meshVisible === false || renderable === false) return false;
-  if (!mesh && visible === false) return false;
   return true;
 }
 
 /**
  * Render live tile meshes into a mask render texture.
  *
- * This path samples the tile's currently rendered alpha directly from the live mesh, which keeps hover-fade and native occlusion behavior synchronized with the tile's currently visible image instead of trying to infer the fade amount from document state.
+ * Keep live meshes in canvas coordinates so spatial occlusion samples the same pixels as the visible tile. World-mask atlases apply only the additional screen-to-atlas projection.
  *
  * @param {PIXI.RenderTexture} outRT
  * @param {{ includeBackground?: boolean, shouldIncludeTile?: (t: Tile) => boolean, candidates?: Array<{ tile: Tile, mesh: PIXI.DisplayObject|null }>, restrictWeather?: boolean|null, restrictionKind?: "particles"|"filters"|"weather", clear?: boolean, blendMode?: number }} [opts]
@@ -3704,7 +3863,8 @@ function renderLiveTileMeshesIntoRT(
   const tileCandidates = Array.isArray(candidates)
     ? candidates
     : getTileMaskCandidates({ includeBackground, shouldIncludeTile });
-  const stageTransform = _tileMaskStageMatrix(outRT);
+  const stageTransform = _maskRenderTextureWorldMatrix(outRT);
+  if (stageTransform) stageTransform.append(rawStageMatrix().invert());
   const meshes = [];
   for (const candidate of tileCandidates) {
     const mesh = _getTileMaskCandidateMesh(candidate);
@@ -3713,32 +3873,24 @@ function renderLiveTileMeshesIntoRT(
       tileRestrictsWeatherForMask(candidate, restrictionKind) !== restrictWeather
     )
       continue;
-    if (tileCandidateHasRenderableLiveMesh(candidate)) meshes.push(mesh);
+    if (
+      tileCandidateHasRenderableLiveMesh(candidate) &&
+      fxmUpdateDisplayObjectWorldTransform(mesh, { updateParents: true })
+    )
+      meshes.push(mesh);
   }
 
   const batch = (_tmpLiveTileMaskBatch ??= new LiveTileMaskBatch());
-  let batchResult;
-  try {
-    batchResult = batch.render(r, outRT, meshes, { transform: stageTransform, clear, blendMode });
-  } catch (error) {
-    logger.debug("FXMaster:", error);
-    if (clear) clearTileMaskRenderTexture(outRT);
-    return false;
-  }
-  if (batchResult !== null) {
-    return batchResult;
-  }
-
   let rendered = false;
-  for (const mesh of meshes) {
+  const renderIndividual = (mesh) => {
     const prevBlendMode = mesh.blendMode;
     try {
       mesh.blendMode = blendMode;
-      r.render(mesh, {
+      renderTexturePass(r, mesh, {
         renderTexture: outRT,
         clear: clear && !rendered,
         transform: stageTransform,
-        skipUpdateTransform: false,
+        skipUpdateTransform: true,
       });
       rendered = true;
     } catch (err) {
@@ -3750,7 +3902,34 @@ function renderLiveTileMeshesIntoRT(
         logger.debug("FXMaster:", err);
       }
     }
+  };
+  let group = [];
+  const seen = new Set();
+  const flush = () => {
+    if (!group.length) return;
+    let result = null;
+    try {
+      result = batch.render(r, outRT, group, { transform: stageTransform, clear: clear && !rendered, blendMode });
+    } catch (error) {
+      logger.debug("FXMaster:", error);
+      result = false;
+    }
+    if (result === null) for (const mesh of group) renderIndividual(mesh);
+    else rendered = result || rendered;
+    group = [];
+    seen.clear();
+  };
+  for (const mesh of meshes) {
+    if (seen.has(mesh)) flush();
+    if (batch.canRenderMesh(mesh, outRT)) {
+      group.push(mesh);
+      seen.add(mesh);
+    } else {
+      flush();
+      renderIndividual(mesh);
+    }
   }
+  flush();
 
   if (!rendered && clear) clearTileMaskRenderTexture(outRT);
   return rendered;
@@ -3760,9 +3939,9 @@ function renderLiveTileMeshesIntoRT(
  * Collect tile sprites in world space for alpha masking.
  *
  * All eligible scene tiles now participate by default. Four mask modes are supported:
- * - `suppression`: visible tiles contribute by their live alpha, while Restricts Weather tiles contribute fully even when hovered or revealed.
+ * - `suppression`: tiles contribute by their live visual alpha; ordered restriction masks handle weather separately.
  * - `visible`: tiles contribute only by their current visual alpha.
- * - `weatherReveal`: Restricts Weather tiles contribute by their revealed amount, so only transparent portions suppress behind-tile filter rendering.
+ * - `weatherReveal`: Restricts Weather tiles contribute by their revealed amount, so only transparent portions suppress effects behind the tile.
  * - `solid`: tiles contribute fully, ignoring live fade state while still respecting the source texture alpha.
  *
  * @param {Array<{ tile: Tile, mesh: PIXI.DisplayObject|null }>} candidates
@@ -3795,7 +3974,7 @@ function collectTileAlphaSpritesFromCandidates(candidates, { mode = "suppression
         : getTileSuppressionMaskAlpha(candidate, { restrictionKind });
     if (!(alpha > 0.001)) continue;
 
-    const spr = _acquireTileSprite(tex);
+    const spr = _acquireTileSpriteContent(icon, tex) ?? _acquireTileSprite(tex);
     spr.alpha = Math.max(0, Math.min(1, alpha));
     try {
       spr.anchor.set(icon.anchor?.x ?? 0.5, icon.anchor?.y ?? 0.5);
@@ -3813,7 +3992,7 @@ function collectTileAlphaSpritesFromCandidates(candidates, { mode = "suppression
         releaseTileSprites([spr]);
         continue;
       }
-      spr.transform.setFromMatrix(stageLocal);
+      if (!_tileSpriteContent?.applyTransform(spr, stageLocal)) spr.transform.setFromMatrix(stageLocal);
     } catch {
       releaseTileSprites([spr]);
       continue;
@@ -3827,9 +4006,9 @@ function collectTileAlphaSpritesFromCandidates(candidates, { mode = "suppression
  * Collect tile sprites in world space for alpha masking.
  *
  * All eligible scene tiles now participate by default. Four mask modes are supported:
- * - `suppression`: visible tiles contribute by their live alpha, while Restricts Weather tiles contribute fully even when hovered or revealed.
+ * - `suppression`: tiles contribute by their live visual alpha; ordered restriction masks handle weather separately.
  * - `visible`: tiles contribute only by their current visual alpha.
- * - `weatherReveal`: Restricts Weather tiles contribute by their revealed amount, so only transparent portions suppress behind-tile filter rendering.
+ * - `weatherReveal`: Restricts Weather tiles contribute by their revealed amount, so only transparent portions suppress effects behind the tile.
  * - `solid`: tiles contribute fully, ignoring live fade state while still respecting the source texture alpha.
  *
  * @param {{ includeBackground?: boolean, shouldIncludeTile?: (t: Tile) => boolean, includeOffscreen?: boolean, mode?: "suppression"|"visible"|"weatherReveal"|"solid", restrictionKind?: "particles"|"filters"|"weather" }} [opts]
@@ -3949,7 +4128,7 @@ function _tokenParticipatesInBelowTokenMask(token) {
   const onCurrentLevel = isDocumentOnCurrentCanvasLevel(token?.document ?? null, tokenElevation);
   const lowerThanViewedLevel = _tokenIsBelowViewedCanvasLevel(token);
   const explicitlyRevealed = token?.controlled === true;
-  const directlyHovered = lowerThanViewedLevel ? _tokenIsDirectlyHoveredForBelowTokenMask(token) : false;
+  const directlyHovered = lowerThanViewedLevel ? tokenIsDirectlyHovered(token) : false;
 
   /**
    * Legacy Level reveal handling retains direct hover or control for lower tokens.
@@ -3970,22 +4149,6 @@ function _tokenParticipatesInBelowTokenMask(token) {
   if (revealAllowsBelowMask) return true;
 
   return false;
-}
-/**
- * Return the token center point used for live scene-mask visibility checks.
- *
- * @param {Token|null|undefined} token
- * @returns {PIXI.Point|{x:number, y:number}|null}
- * @private
- */
-function _getTokenCenterPoint(token) {
-  const boundsCenter = token?.bounds?.center ?? null;
-  if (Number.isFinite(boundsCenter?.x) && Number.isFinite(boundsCenter?.y)) return boundsCenter;
-
-  const tokenCenter = token?.center ?? null;
-  if (Number.isFinite(tokenCenter?.x) && Number.isFinite(tokenCenter?.y)) return tokenCenter;
-
-  return null;
 }
 
 /**
@@ -4480,30 +4643,6 @@ export function sceneMaskContainsTokenCenter(token) {
 }
 
 /**
- * Return whether the token is directly hovered.
- * @param {object|null|undefined} token
- * @returns {boolean}
- * @private
- */
-function _tokenIsDirectlyHoveredForBelowTokenMask(token) {
-  if (!token || token.destroyed) return false;
-  if (token.hover === true || token.hovered === true) return true;
-
-  const hovered = [canvas?.tokens?.hover, token?.layer?.hover, canvas?.activeLayer?.hover].filter(Boolean);
-  const tokenId = token?.document?.id ?? token?.id ?? null;
-  const tokenUuid = token?.document?.uuid ?? null;
-  for (const candidate of hovered) {
-    if (candidate === token) return true;
-    const candidateId = candidate?.document?.id ?? candidate?.id ?? null;
-    if (candidateId && tokenId && String(candidateId) === String(tokenId)) return true;
-    const candidateUuid = candidate?.document?.uuid ?? null;
-    if (candidateUuid && tokenUuid && candidateUuid === tokenUuid) return true;
-  }
-
-  return false;
-}
-
-/**
  * Return whether upper-Level reveal should allow this token to contribute a below-token cutout.
  *
  * Completed/active native reveal states and Foundry's live scene mask are accepted directly by default. When direct-hover gating is requested for a lower-Level token, every non-controlled reveal signal must also coincide with Foundry's own token-hover state.
@@ -4517,13 +4656,12 @@ export function tokenUpperLevelRevealAllowsBelowTokenMask(token, { requireDirect
   const levelVisibility = getTokenLevelVisibilityForMask(token);
   if (levelVisibility !== null) {
     return (
-      levelVisibility &&
-      (!requireDirectHoverForSceneMask || token.controlled === true || _tokenIsDirectlyHoveredForBelowTokenMask(token))
+      levelVisibility && (!requireDirectHoverForSceneMask || token.controlled === true || tokenIsDirectlyHovered(token))
     );
   }
   if (token?.controlled === true) return true;
 
-  const directlyHovered = _tokenIsDirectlyHoveredForBelowTokenMask(token);
+  const directlyHovered = tokenIsDirectlyHovered(token);
   if (requireDirectHoverForSceneMask && !directlyHovered) return false;
   if (sceneMaskContainsTokenCenter(token) === true) return true;
 
@@ -4634,30 +4772,6 @@ function _isTokenOccludedByOverhead(token) {
 }
 
 /**
- * Resolve a tile placeable from a primary-canvas candidate without touching deprecated `PrimaryCanvasObject#document` accessors.
- *
- * @param {unknown} candidate
- * @returns {Tile|null}
- * @private
- */
-function _resolveTilePlaceable(candidate) {
-  if (!candidate) return null;
-
-  if (candidate?.constructor?.name === "Tile") return candidate;
-
-  const linked = fxmLinkedPlaceableFromDisplayObject(candidate);
-  if (linked?.constructor?.name === "Tile") return linked;
-
-  const directDocName = candidate?.constructor?.documentName ?? candidate?.documentName ?? null;
-  if (directDocName === "Tile") return candidate;
-
-  const linkedDocName = linked?.constructor?.documentName ?? linked?.documentName ?? null;
-  if (linkedDocName === "Tile") return linked;
-
-  return null;
-}
-
-/**
  * Return whether a non-tile occludable candidate is currently in a live reveal state.
  *
  * Native Levels surface occluders can expose lower levels through hover-driven occlusion without updating placeable visibility flags. When a higher-level surface reports active occlusion or a completed hover-fade state, it is not treated as hiding tokens for below-token masking.
@@ -4670,15 +4784,12 @@ function _occludableCandidateIsRevealed(candidate) {
   if (!candidate) return false;
   if (candidate?.occluded === true) return true;
 
-  const hoverFadeState = fxmGetPublicHoverFadeState(candidate, candidate?.mesh);
+  const hoverFadeState = getRenderedHoverFadeState(candidate, candidate?.mesh);
   if (hoverFadeState?.faded) return true;
 
-  const occlusionAmount = Number(
-    candidate?.mesh?.fadeOcclusion ??
-      candidate?.fadeOcclusion ??
-      candidate?.mesh?.shader?.uniforms?.fadeOcclusion ??
-      hoverFadeState?.occlusion ??
-      0,
+  const occlusionAmount = Math.max(
+    getRenderedOcclusionState(candidate.mesh ?? candidate)?.fade ?? 0,
+    hoverFadeState?.occlusion ?? 0,
   );
   return Number.isFinite(occlusionAmount) && occlusionAmount > 0;
 }
@@ -4709,7 +4820,7 @@ function _tileModeDisablesOcclusion(mode) {
  * @private
  */
 function _tileIsHoverRevealed(tileObj) {
-  const hoverFadeState = fxmGetPublicHoverFadeState(tileObj?.mesh, tileObj);
+  const hoverFadeState = getRenderedHoverFadeState(tileObj?.mesh, tileObj);
   if (hoverFadeState?.faded) return true;
 
   const fadeOcclusion = getTileFadeOcclusionAmount(tileObj);
@@ -4904,38 +5015,21 @@ export function composeMaskMinusTokens(baseRT, { outRT } = {}) {
   spr.position.set(0, 0);
   spr.scale.set(1, 1);
   spr.rotation = 0;
-  r.render(spr, { renderTexture: out, clear: true });
+  renderTexturePass(r, spr, { renderTexture: out, clear: true });
 
-  const Msnap = _maskRenderTextureMatrix(out);
-  const c = (_tmpTokenMaskContainer ??= new PIXI.Container());
-  try {
-    c.removeChildren();
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-  }
-  c.transform.setFromMatrix(Msnap);
-  c.roundPixels = false;
-  for (const s of collectTokenAlphaSprites({
-    respectOcclusion: true,
-    excludeOccludedByTiles: true,
-    excludedTokens,
-    includeOffscreen: !!worldAtlas,
-  })) {
-    s.blendMode = PIXI.BLEND_MODES.DST_OUT;
-    s.roundPixels = false;
-    c.addChild(s);
-  }
-  if (c.children.length) r.render(c, { renderTexture: out, clear: false, skipUpdateTransform: false });
-
+  renderPooledTokenMask(
+    r,
+    out,
+    {
+      respectOcclusion: true,
+      excludeOccludedByTiles: true,
+      excludedTokens,
+      includeOffscreen: !!worldAtlas,
+    },
+    PIXI.BLEND_MODES.DST_OUT,
+    false,
+  );
   subtractDynamicRingsFromRT(out, { respectOcclusion: true, excludedTokens, includeOffscreen: !!worldAtlas });
-  const poolable = [];
-  for (const child of c.children) poolable.push(child);
-  try {
-    c.removeChildren();
-    releaseTokenSprites(poolable);
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-  }
 
   try {
     out.baseTexture.scaleMode = PIXI.SCALE_MODES.LINEAR;
@@ -5094,7 +5188,7 @@ export function composeMaskMinusCoverageRT(baseRT, coverageRTs, { outRT } = {}) 
     spr.position.set(0, 0);
     spr.scale.set(1, 1);
     spr.rotation = 0;
-    r.render(spr, { renderTexture: out, clear: true });
+    renderTexturePass(r, spr, { renderTexture: out, clear: true });
   } catch (err) {
     logger.debug("FXMaster:", err);
   }
@@ -5115,7 +5209,7 @@ export function composeMaskMinusCoverageRT(baseRT, coverageRTs, { outRT } = {}) 
       eraseSprite.transform.setFromMatrix(_coverageComposeSpriteMatrix(out, coverageRT));
       const scaleMode = _coverageScaleModeForCompose(coverageRT);
       _withCoverageSamplingMode(coverageRT, scaleMode, () =>
-        r.render(eraseSprite, { renderTexture: out, clear: false }),
+        renderTexturePass(r, eraseSprite, { renderTexture: out, clear: false }),
       );
     } catch (err) {
       logger.debug("FXMaster:", err);
@@ -5186,6 +5280,29 @@ export function ensureCssSpaceMaskSprite(node, texture, name = "fxmaster:css-mas
   return spr;
 }
 
+/** Render token bodies and return every borrowed sprite to the pool, including after interrupted draws. */
+function renderPooledTokenMask(renderer, target, options, blendMode, clear) {
+  const container = (_tmpTokenMaskContainer ??= new PIXI.Container());
+  container.removeChildren();
+  container.transform.setFromMatrix(_maskRenderTextureMatrix(target));
+  container.roundPixels = false;
+  const sprites = collectTokenAlphaSprites(options);
+  try {
+    for (const sprite of sprites) {
+      sprite.blendMode = blendMode;
+      sprite.roundPixels = false;
+      container.addChild(sprite);
+    }
+    if (clear || sprites.length) renderTexturePass(renderer, container, { renderTexture: target, clear });
+  } finally {
+    try {
+      container.removeChildren();
+    } finally {
+      releaseTokenSprites(sprites);
+    }
+  }
+}
+
 /**
  * Render a tokens-only silhouette into a given RT.
  * @param {PIXI.RenderTexture} outRT
@@ -5197,41 +5314,9 @@ export function repaintTokensMaskInto(outRT, { shouldIncludeToken = null } = {})
   if (_repaintLevelTokenMaskInto(outRT, { shouldIncludeToken })) return;
   const worldAtlas = getMaskRenderTextureWorldAtlas(outRT);
   const excludedTokens = getTileOccludedTokens({ includeOffscreen: !!worldAtlas });
-  const Msnap = _maskRenderTextureMatrix(outRT);
-  const cont = (_tmpTokenMaskContainer ??= new PIXI.Container());
-  try {
-    cont.removeChildren();
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-  }
-  cont.transform.setFromMatrix(Msnap);
-  cont.roundPixels = false;
-  for (const s of collectTokenAlphaSprites({
-    shouldIncludeToken,
-    respectOcclusion: true,
-    excludeOccludedByTiles: true,
-    excludedTokens,
-    includeOffscreen: !!worldAtlas,
-  })) {
-    s.blendMode = PIXI.BLEND_MODES.NORMAL;
-    s.roundPixels = false;
-    cont.addChild(s);
-  }
-  r.render(cont, { renderTexture: outRT, clear: true, skipUpdateTransform: false });
-  paintDynamicRingsInto(outRT, {
-    shouldIncludeToken,
-    respectOcclusion: true,
-    excludedTokens,
-    includeOffscreen: !!worldAtlas,
-  });
-  const poolable = [];
-  for (const child of cont.children) poolable.push(child);
-  try {
-    cont.removeChildren();
-    releaseTokenSprites(poolable);
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-  }
+  const options = { shouldIncludeToken, respectOcclusion: true, excludedTokens, includeOffscreen: !!worldAtlas };
+  renderPooledTokenMask(r, outRT, { ...options, excludeOccludedByTiles: true }, PIXI.BLEND_MODES.NORMAL, true);
+  paintDynamicRingsInto(outRT, options);
 }
 
 /**
@@ -5291,7 +5376,8 @@ function _paintLevelTokenMaskGroup(outRT, tokens, batch = null) {
       sprite.blendMode = PIXI.BLEND_MODES.NORMAL;
       container.addChild(sprite);
     }
-    if (sprites.length) renderer.render(container, { renderTexture: outRT, clear: false, skipUpdateTransform: false });
+    if (sprites.length)
+      renderTexturePass(renderer, container, { renderTexture: outRT, clear: false, skipUpdateTransform: false });
   } finally {
     container.removeChildren();
     releaseTokenSprites(sprites);
@@ -5349,7 +5435,7 @@ function _flushOrderedTokenMaskBatch(batch) {
   batch.eligibilityReusable = false;
   if (!batch.clear && !batch.container.children.length) return;
   try {
-    canvas.app.renderer.render(batch.container, {
+    renderTexturePass(canvas.app.renderer, batch.container, {
       renderTexture: batch.outRT,
       clear: batch.clear,
       skipUpdateTransform: false,
@@ -5358,6 +5444,27 @@ function _flushOrderedTokenMaskBatch(batch) {
   } finally {
     _releaseOrderedTokenMaskBatch(batch);
   }
+}
+
+/**
+ * Return whether artwork supports the existing plain coverage proxy path.
+ * @param {object} object
+ * @param {PIXI.RenderTexture} outRT
+ * @returns {boolean}
+ * @private
+ */
+function _canRenderLevelCoverProxy(object, outRT) {
+  const texture = object?.texture;
+  return !!(
+    object &&
+    !object.destroyed &&
+    texture?.valid &&
+    !texture.destroyed &&
+    !texture.baseTexture?.destroyed &&
+    texture.baseTexture !== outRT?.baseTexture &&
+    (object.constructor?.name === "PrimarySpriteMesh" || String(object.name ?? "").startsWith("Level.")) &&
+    !fxmGetCanvasLevelTextureSurfaceOcclusion(object)
+  );
 }
 
 /**
@@ -5372,19 +5479,10 @@ function _flushOrderedTokenMaskBatch(batch) {
  */
 function _renderLevelCoverProxies(outRT, objects, blendMode = PIXI.BLEND_MODES.ERASE, clear = false, batch = null) {
   const renderer = canvas?.app?.renderer;
-  const base = outRT?.baseTexture;
 
   if (!renderer) return false;
   if (!objects.length || !_supportsLevelCoverBatchTarget(outRT)) return false;
-  for (const object of objects) {
-    const texture = object?.texture;
-    if (!object || object.destroyed || !texture?.valid || texture.destroyed || texture.baseTexture?.destroyed)
-      return false;
-    if (texture.baseTexture === base) return false;
-    if (object.constructor?.name !== "PrimarySpriteMesh" && !String(object.name ?? "").startsWith("Level."))
-      return false;
-    if (fxmGetCanvasLevelTextureSurfaceOcclusion(object)) return false;
-  }
+  for (const object of objects) if (!_canRenderLevelCoverProxy(object, outRT)) return false;
 
   const container = batch?.container ?? (_tmpTokenLevelCoverContainer ??= new PIXI.Container());
   const pool = batch ? _tmpOrderedTokenCoverSprites : _tmpTokenLevelCoverSprites;
@@ -5404,7 +5502,7 @@ function _renderLevelCoverProxies(outRT, objects, blendMode = PIXI.BLEND_MODES.E
       sprite.filters = null;
       container.addChild(sprite);
     }
-    if (!batch) renderer.render(container, { renderTexture: outRT, clear, skipUpdateTransform: false });
+    if (!batch) renderTexturePass(renderer, container, { renderTexture: outRT, clear, skipUpdateTransform: false });
 
     return true;
   } finally {
@@ -5446,7 +5544,7 @@ function _eraseTokenTileCovers(outRT, candidates) {
   sprite.alpha = 1;
   sprite.blendMode = PIXI.BLEND_MODES.ERASE;
   try {
-    canvas.app.renderer.render(sprite, { renderTexture: outRT, clear: false, skipUpdateTransform: false });
+    renderTexturePass(canvas.app.renderer, sprite, { renderTexture: outRT, clear: false, skipUpdateTransform: false });
   } finally {
     sprite.texture = PIXI.Texture.EMPTY;
   }
@@ -5528,7 +5626,11 @@ function _repaintLevelTokenMaskInto(outRT, { shouldIncludeToken = null } = {}) {
     sprite.alpha = 1;
     sprite.blendMode = PIXI.BLEND_MODES.ERASE;
     try {
-      canvas.app.renderer.render(sprite, { renderTexture: outRT, clear: false, skipUpdateTransform: false });
+      renderTexturePass(canvas.app.renderer, sprite, {
+        renderTexture: outRT,
+        clear: false,
+        skipUpdateTransform: false,
+      });
     } finally {
       sprite.texture = PIXI.Texture.EMPTY;
     }
@@ -5564,15 +5666,28 @@ function _repaintLevelTokenMaskInto(outRT, { shouldIncludeToken = null } = {}) {
 
 /** Release scratch resources used for Level-aware token and live tile coverage. */
 export function clearTokenLevelMaskResources() {
+  _tileSpriteContent?.clear();
   _tileCoverageSignatureCache = new WeakMap();
   _tokenCoverageSignatureCache = new WeakMap();
-  _tokenTransformKeyCache = new WeakMap();
+  _coverageTransformKeyCache = new WeakMap();
   _tokenTextureKeyCache = new WeakMap();
   _clearRegionMaskGeometryCache();
   _tmpCutoutMaskPass?.destroy();
   _tmpCutoutMaskPass = null;
   _tmpLiveTileMaskBatch?.destroy();
   _tmpLiveTileMaskBatch = null;
+  _tmpDynamicRingMaskBatch?.destroy();
+  _tmpDynamicRingMaskBatch = null;
+  _tmpTileWeatherRevealPass?.destroy();
+  _tmpTileWeatherRevealPass = null;
+  _tmpTileWeatherRevealFilter?.destroy();
+  _tmpTileWeatherRevealFilter = null;
+  _tmpTileWeatherRevealSprite?.destroy();
+  _tmpTileWeatherRevealSprite = null;
+  _tmpTileWeatherRevealSolidRT?.destroy(true);
+  _tmpTileWeatherRevealSolidRT = null;
+  _tmpTileWeatherRevealVisibleRT?.destroy(true);
+  _tmpTileWeatherRevealVisibleRT = null;
   _tmpTokenLevelCoverContainer?.destroy();
   _tmpTokenLevelCoverContainer = null;
   for (const sprite of _tmpTokenLevelCoverSprites) sprite.destroy();
@@ -5595,7 +5710,7 @@ export function clearTokenLevelMaskResources() {
  * Render a tiles-only silhouette into a given RT.
  *
  * @param {PIXI.RenderTexture} outRT
- * @param {{ mode?: "suppression"|"visible"|"weatherReveal", eraseUpperCoverage?: boolean, restrictionKind?: "particles"|"filters"|"weather" }} [opts]
+ * @param {{ mode?: "suppression"|"visible"|"solid"|"weatherReveal", eraseUpperCoverage?: boolean, restrictionKind?: "particles"|"filters"|"weather", tileIds?: Set<string>|null, tileSelection?: object|null, batchUnoccludedRadial?: boolean }} [opts] A selection must be freshly validated in the same synchronous scope without intervening source synchronization or rendering.
  */
 export function repaintTilesMaskInto(
   outRT,
@@ -5603,10 +5718,14 @@ export function repaintTilesMaskInto(
     mode = "suppression",
     includeBackground = false,
     shouldIncludeTile = null,
+    tileIds = null,
     eraseUpperCoverage = true,
     restrictionKind = "weather",
+    tileSelection = null,
+    batchUnoccludedRadial = false,
   } = {},
 ) {
+  if (mode === "suppression") mode = "visible";
   const r = canvas?.app?.renderer;
   if (!r || !outRT) return;
 
@@ -5622,11 +5741,12 @@ export function repaintTilesMaskInto(
     return (tile) => list.every((predicate) => predicate(tile));
   };
 
-  const renderVisibleTileCoverageIntoRT = (renderTexture, predicate, { clear = true } = {}) => {
-    const candidates = getTileMaskCandidates({
+  const renderVisibleTileCoverageIntoRT = (renderTexture, predicate, { clear = true, candidates = null } = {}) => {
+    candidates ??= getTileMaskCandidates({
       includeBackground,
       shouldIncludeTile: predicate,
       includeOffscreen: !!worldAtlas,
+      tileIds,
     });
     const explicitRadialCandidates = candidates.filter(
       (candidate) => tileHasRadialOcclusionMode(candidate) && !tileHasNonRadialSpatialOcclusionMode(candidate),
@@ -5656,6 +5776,7 @@ export function repaintTilesMaskInto(
       ? renderRadialVisibleTilesIntoRT(renderTexture, explicitRadialCandidates, {
           clear: clear && !renderedStandard,
           restrictionKind: resolvedRestrictionKind,
+          batchUnoccludedRadial,
         })
       : false;
 
@@ -5664,34 +5785,16 @@ export function repaintTilesMaskInto(
   };
 
   const weatherRestrictedOnly = (tile) => tileRestrictsWeatherForMask(tile, resolvedRestrictionKind);
-  const weatherAllowedOnly = (tile) => !tileRestrictsWeatherForMask(tile, resolvedRestrictionKind);
 
   if (mode === "visible") {
-    renderVisibleTileCoverageIntoRT(outRT, shouldIncludeTile, { clear: true });
-    if (eraseUpperCoverage) _eraseUnrevealedUpperLevelCoverageFromMask(outRT);
-    return;
-  }
-
-  if (mode === "suppression") {
-    const renderedVisible = renderVisibleTileCoverageIntoRT(
-      outRT,
-      combineTilePredicate(shouldIncludeTile, weatherAllowedOnly),
-      { clear: true },
-    );
-
-    const restrictedCandidates = getTileMaskCandidates({
-      includeBackground,
-      shouldIncludeTile: combineTilePredicate(shouldIncludeTile, weatherRestrictedOnly),
-      includeOffscreen: !!worldAtlas,
-    });
-    renderTileSpritesIntoRT(
-      outRT,
-      collectTileAlphaSpritesFromCandidates(restrictedCandidates, {
-        mode: "solid",
-        restrictionKind: resolvedRestrictionKind,
-      }),
-      { clear: !renderedVisible },
-    );
+    const candidates =
+      !shouldIncludeTile &&
+      !tileIds &&
+      tileSelection?.includeOffscreen === !!worldAtlas &&
+      Array.isArray(tileSelection.candidates)
+        ? tileSelection.candidates
+        : null;
+    renderVisibleTileCoverageIntoRT(outRT, shouldIncludeTile, { clear: true, candidates });
     if (eraseUpperCoverage) _eraseUnrevealedUpperLevelCoverageFromMask(outRT);
     return;
   }
@@ -5702,81 +5805,41 @@ export function repaintTilesMaskInto(
       includeBackground,
       shouldIncludeTile: revealPredicate,
       includeOffscreen: !!worldAtlas,
+      tileIds,
     });
-    const radialRevealCandidates = revealCandidates.filter(tileHasRadialOcclusionMode);
-    const radialRevealSet = new Set(radialRevealCandidates);
-    const nonRadialSpatialRevealSet = new Set(revealCandidates.filter(tileHasNonRadialSpatialOcclusionReveal));
-    const baseRevealCandidates = revealCandidates.filter(
-      (candidate) => !radialRevealSet.has(candidate) || nonRadialSpatialRevealSet.has(candidate),
-    );
-    const dynamicRevealCandidates = revealCandidates.filter(
-      (candidate) => !radialRevealSet.has(candidate) && !nonRadialSpatialRevealSet.has(candidate),
-    );
-    const liveRevealCandidates = dynamicRevealCandidates.filter((candidate) =>
-      tileCandidateHasRenderableLiveMesh(candidate),
-    );
-    const fallbackRevealCandidates = dynamicRevealCandidates.filter(
-      (candidate) => !tileCandidateHasRenderableLiveMesh(candidate),
-    );
+    if (!revealCandidates.length) {
+      clearTileMaskRenderTexture(outRT);
+      return;
+    }
 
-    let rendered = renderTileSpritesIntoRT(
-      outRT,
-      collectTileAlphaSpritesFromCandidates(baseRevealCandidates, {
+    _tmpTileWeatherRevealSolidRT = _ensureScratchRTLike(_tmpTileWeatherRevealSolidRT, outRT);
+    _tmpTileWeatherRevealVisibleRT = _ensureScratchRTLike(_tmpTileWeatherRevealVisibleRT, outRT);
+    const solidRT = copyMaskRenderTextureMetadata(outRT, _tmpTileWeatherRevealSolidRT);
+    const visibleRT = copyMaskRenderTextureMetadata(outRT, _tmpTileWeatherRevealVisibleRT);
+    if (!solidRT || !visibleRT) {
+      clearTileMaskRenderTexture(outRT);
+      return;
+    }
+
+    renderTileSpritesIntoRT(
+      solidRT,
+      collectTileAlphaSpritesFromCandidates(revealCandidates, {
         mode: "solid",
         restrictionKind: resolvedRestrictionKind,
       }),
-      {
-        clear: true,
-      },
+      { clear: true },
     );
-
-    if (liveRevealCandidates.length) {
-      renderLiveTileMeshesIntoRT(outRT, {
-        candidates: liveRevealCandidates,
-        clear: false,
-        blendMode: PIXI.BLEND_MODES.ERASE,
-        mode: "visible",
-      });
-      rendered = true;
-    }
-
-    if (fallbackRevealCandidates.length) {
-      renderTileSpritesIntoRT(
-        outRT,
-        collectTileAlphaSpritesFromCandidates(fallbackRevealCandidates, {
-          mode: "visible",
-          restrictionKind: resolvedRestrictionKind,
-        }),
-        {
-          clear: false,
-          blendMode: PIXI.BLEND_MODES.ERASE,
-        },
-      );
-      rendered = true;
-    }
-
-    if (radialRevealCandidates.length) {
-      rendered =
-        renderTileSpritesIntoRT(
-          outRT,
-          collectTileAlphaSpritesFromCandidates(radialRevealCandidates, {
-            mode: "weatherReveal",
-            restrictionKind: resolvedRestrictionKind,
-          }),
-          { clear: !rendered },
-        ) || rendered;
-      rendered =
-        renderRadialTileRevealsIntoRT(outRT, radialRevealCandidates, {
-          clear: !rendered,
-          restrictionKind: resolvedRestrictionKind,
-        }) || rendered;
-    }
-
-    if (!rendered) clearTileMaskRenderTexture(outRT);
+    renderVisibleTileCoverageIntoRT(visibleRT, null, { candidates: revealCandidates });
+    renderTileWeatherRevealDifference(outRT, solidRT, visibleRT);
     return;
   }
 
-  const candidates = getTileMaskCandidates({ includeBackground, shouldIncludeTile, includeOffscreen: !!worldAtlas });
+  const candidates = getTileMaskCandidates({
+    includeBackground,
+    shouldIncludeTile,
+    includeOffscreen: !!worldAtlas,
+    tileIds,
+  });
   renderTileSpritesIntoRT(
     outRT,
     collectTileAlphaSpritesFromCandidates(candidates, { mode, restrictionKind: resolvedRestrictionKind }),
@@ -5838,10 +5901,10 @@ function _renderBinaryRegionMaskRT(rt, region, stageMatrix, recordBounds = false
   solidsGfx.blendMode = PIXI.BLEND_MODES.NORMAL;
   holesGfx.blendMode = PIXI.BLEND_MODES.ERASE;
 
-  r.render(solidsGfx, { renderTexture: rt, clear: true });
+  renderTexturePass(r, solidsGfx, { renderTexture: rt, clear: true });
 
   if (hasHoles) {
-    r.render(holesGfx, { renderTexture: rt, clear: false });
+    renderTexturePass(r, holesGfx, { renderTexture: rt, clear: false });
   }
   if (recordBounds) {
     rt.__fxmRegionMaskBounds = solidsGfx.getBounds(true, rt.__fxmRegionMaskBounds ?? new PIXI.Rectangle());
@@ -5874,7 +5937,7 @@ function _renderSceneSuppressionHardRegionDirect(rt, shapes, stageMatrix) {
   solidsGfx.blendMode = PIXI.BLEND_MODES.ERASE;
 
   try {
-    r.render(solidsGfx, { renderTexture: rt, clear: false });
+    renderTexturePass(r, solidsGfx, { renderTexture: rt, clear: false });
     return true;
   } catch (err) {
     logger.debug("FXMaster:", err);
@@ -6002,8 +6065,7 @@ function _createRegionMaskCanvas(width, height) {
  * @private
  */
 function _rasterizeRegionBinaryCanvas(region, bounds, stageMatrix, resolution) {
-  const res = Math.max(0.25, Number(resolution) || 1);
-  const canvasEl = _createRegionMaskCanvas(bounds.width * res, bounds.height * res);
+  const canvasEl = _createRegionMaskCanvas(bounds.width * resolution, bounds.height * resolution);
   if (!canvasEl) return null;
 
   const ctx = canvasEl.getContext("2d", { willReadFrequently: true });
@@ -6011,12 +6073,12 @@ function _rasterizeRegionBinaryCanvas(region, bounds, stageMatrix, resolution) {
 
   ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
   ctx.setTransform(
-    stageMatrix.a * res,
-    stageMatrix.b * res,
-    stageMatrix.c * res,
-    stageMatrix.d * res,
-    (stageMatrix.tx - bounds.x) * res,
-    (stageMatrix.ty - bounds.y) * res,
+    stageMatrix.a * resolution,
+    stageMatrix.b * resolution,
+    stageMatrix.c * resolution,
+    stageMatrix.d * resolution,
+    (stageMatrix.tx - bounds.x) * resolution,
+    (stageMatrix.ty - bounds.y) * resolution,
   );
   ctx.imageSmoothingEnabled = false;
 
@@ -6195,10 +6257,7 @@ function _renderSoftRegionMaskRT(rt, region, stageMatrix, { viewportWidth, viewp
   if (!r || !rt || !(fadeCssPx > 0)) return false;
 
   const bounds = _computeRegionSoftMaskBounds(region, stageMatrix, viewportWidth, viewportHeight, fadeCssPx);
-  if (!bounds) {
-    r.render(new PIXI.Graphics(), { renderTexture: rt, clear: true });
-    return true;
-  }
+  if (!bounds) return _clearSceneAllowOverlayRT(rt);
 
   const softRes = safeMaskResolutionForCssArea(bounds.width, bounds.height, Number(resolution) || 1);
   const binaryCanvas = _rasterizeRegionBinaryCanvas(region, bounds, stageMatrix, softRes);
@@ -6208,6 +6267,7 @@ function _renderSoftRegionMaskRT(rt, region, stageMatrix, { viewportWidth, viewp
   if (!alphaCanvas) return false;
 
   let texture = null;
+  const spr = (_tmpRegionCanvasSprite ??= new PIXI.Sprite());
   try {
     const base = PIXI.BaseTexture.from(alphaCanvas, {
       scaleMode: PIXI.SCALE_MODES.LINEAR,
@@ -6216,7 +6276,6 @@ function _renderSoftRegionMaskRT(rt, region, stageMatrix, { viewportWidth, viewp
     });
     texture = new PIXI.Texture(base);
 
-    const spr = (_tmpRegionCanvasSprite ??= new PIXI.Sprite());
     spr.texture = texture;
     spr.blendMode = PIXI.BLEND_MODES.NORMAL;
     spr.alpha = 1;
@@ -6228,26 +6287,19 @@ function _renderSoftRegionMaskRT(rt, region, stageMatrix, { viewportWidth, viewp
     spr.height = bounds.height;
     spr.filters = null;
 
-    r.render(spr, { renderTexture: rt, clear: true });
-    spr.texture = PIXI.Texture.EMPTY;
+    renderTexturePass(r, spr, { renderTexture: rt, clear: true });
+    return true;
   } catch (err) {
     logger.debug("FXMaster:", err);
-    if (texture) {
-      try {
-        texture.destroy(true);
-      } catch (e) {
-        logger.debug("FXMaster:", e);
-      }
-    }
     return false;
+  } finally {
+    spr.texture = PIXI.Texture.EMPTY;
+    try {
+      texture?.destroy(true);
+    } catch (err) {
+      logger.debug("FXMaster:", err);
+    }
   }
-
-  try {
-    texture?.destroy(true);
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-  }
-  return true;
 }
 
 /**
@@ -6302,15 +6354,21 @@ function _computeRegionFadeWorld(region, stageMatrix, edgeFadePercent, featherPx
  * @private
  */
 function _rasterizeRegionBinaryCanvasWorld(region, boundsWorld, pixelsPerWorld) {
-  const ppw = Math.max(0.25, Number(pixelsPerWorld) || 1);
-  const canvasEl = _createRegionMaskCanvas(boundsWorld.width * ppw, boundsWorld.height * ppw);
+  const canvasEl = _createRegionMaskCanvas(boundsWorld.width * pixelsPerWorld, boundsWorld.height * pixelsPerWorld);
   if (!canvasEl) return null;
 
   const ctx = canvasEl.getContext("2d", { willReadFrequently: true });
   if (!ctx) return null;
 
   ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
-  ctx.setTransform(ppw, 0, 0, ppw, -boundsWorld.x * ppw, -boundsWorld.y * ppw);
+  ctx.setTransform(
+    pixelsPerWorld,
+    0,
+    0,
+    pixelsPerWorld,
+    -boundsWorld.x * pixelsPerWorld,
+    -boundsWorld.y * pixelsPerWorld,
+  );
   ctx.imageSmoothingEnabled = false;
 
   const shapes = regionMaskTraceShapes(region);
@@ -6384,6 +6442,7 @@ function _trimSceneSuppressionSoftCache(sceneId, maxEntries = 48) {
  * @returns {void}
  */
 export function clearSceneSuppressionSoftMaskCache() {
+  _preservedObjectCacheKeys = new WeakMap();
   _clearRegionMaskGeometryCache();
   _sceneObjectCaptureBatch?.destroy();
   _sceneObjectCaptureBatch = null;
@@ -6425,48 +6484,33 @@ function _getSceneSuppressionSoftMaskEntry(region, stageMatrix, edgeFadePercent)
   const roughHeight = worldBounds.maxY - worldBounds.minY + fadeWorld * 2;
   if (!(roughWidth > 0 && roughHeight > 0)) return null;
 
-  /**
-   * Keep the cached bake density stable in world space. Scene suppression masks are reused across both particles and filters, so camera movement must not raise the bake density or mutate the cache key.
-   */
-  let targetPixelsPerWorld = SCENE_SUPPRESSION_SOFT_MAX_PIXELS_PER_WORLD;
-  {
-    const maxDimWorld = Math.max(roughWidth, roughHeight, 1e-6);
-    const worldArea = Math.max(roughWidth * roughHeight, 1e-6);
-    const spanCap = SCENE_SUPPRESSION_SOFT_MAX_TEXTURE_SPAN / maxDimWorld;
-    const areaCap = Math.sqrt(SCENE_SUPPRESSION_SOFT_MAX_TEXTURE_AREA / worldArea);
-    targetPixelsPerWorld = Math.max(0.25, Math.min(targetPixelsPerWorld, spanCap, areaCap));
-  }
+  /** Reserve two transparent border texels per side and allow for integer canvas dimensions. */
+  const margin = 5;
+  const maxEdge = Math.min(SCENE_SUPPRESSION_SOFT_MAX_TEXTURE_SPAN, getRendererMaxTextureSize());
+  if (!Number.isFinite(roughWidth) || !Number.isFinite(roughHeight) || maxEdge <= margin) return null;
+  let targetPixelsPerWorld = Math.min(
+    SCENE_SUPPRESSION_SOFT_MAX_PIXELS_PER_WORLD,
+    (maxEdge - margin) / Math.max(roughWidth, roughHeight),
+  );
 
-  /**
-   * Pad by the fade width plus a small texel margin so the inward ramp still sees transparent pixels outside the region. The margin is derived from the baked texture density, not the camera scale, so the cache remains pan/zoom invariant.
-   */
-  let aaPadWorld = 2 / Math.max(targetPixelsPerWorld, 1e-6);
-  let boundsWorld = {
-    x: worldBounds.minX - (fadeWorld + aaPadWorld),
-    y: worldBounds.minY - (fadeWorld + aaPadWorld),
-    width: worldBounds.maxX - worldBounds.minX + (fadeWorld + aaPadWorld) * 2,
-    height: worldBounds.maxY - worldBounds.minY + (fadeWorld + aaPadWorld) * 2,
+  /** Solve (width × density + margin) × (height × density + margin) against the pixel budget. */
+  if (
+    (roughWidth * targetPixelsPerWorld + margin) * (roughHeight * targetPixelsPerWorld + margin) >
+    SCENE_SUPPRESSION_SOFT_MAX_TEXTURE_AREA
+  ) {
+    const border = margin * (roughWidth + roughHeight);
+    const available = SCENE_SUPPRESSION_SOFT_MAX_TEXTURE_AREA - margin * margin;
+    targetPixelsPerWorld =
+      (2 * available) / (border + Math.sqrt(border * border + 4 * roughWidth * roughHeight * available));
+  }
+  if (!(targetPixelsPerWorld > 0)) return null;
+  const aaPadWorld = 2 / targetPixelsPerWorld;
+  const boundsWorld = {
+    x: worldBounds.minX - fadeWorld - aaPadWorld,
+    y: worldBounds.minY - fadeWorld - aaPadWorld,
+    width: roughWidth + 2 * aaPadWorld,
+    height: roughHeight + 2 * aaPadWorld,
   };
-
-  {
-    const maxDimWorld = Math.max(boundsWorld.width, boundsWorld.height, 1e-6);
-    const worldArea = Math.max(boundsWorld.width * boundsWorld.height, 1e-6);
-    const spanCap = SCENE_SUPPRESSION_SOFT_MAX_TEXTURE_SPAN / maxDimWorld;
-    const areaCap = Math.sqrt(SCENE_SUPPRESSION_SOFT_MAX_TEXTURE_AREA / worldArea);
-    const cappedPixelsPerWorld = Math.max(0.25, Math.min(targetPixelsPerWorld, spanCap, areaCap));
-    if (cappedPixelsPerWorld < targetPixelsPerWorld) {
-      targetPixelsPerWorld = cappedPixelsPerWorld;
-      aaPadWorld = 2 / Math.max(targetPixelsPerWorld, 1e-6);
-      boundsWorld = {
-        x: worldBounds.minX - (fadeWorld + aaPadWorld),
-        y: worldBounds.minY - (fadeWorld + aaPadWorld),
-        width: worldBounds.maxX - worldBounds.minX + (fadeWorld + aaPadWorld) * 2,
-        height: worldBounds.maxY - worldBounds.minY + (fadeWorld + aaPadWorld) * 2,
-      };
-    }
-  }
-
-  if (!(boundsWorld.width > 0 && boundsWorld.height > 0)) return null;
 
   const key = `${sceneId}:${regionId}:${Math.round(edgeFadePercent * 1000000)}`;
   const geometrySig = regionMaskGeometrySignature(region);
@@ -6550,7 +6594,7 @@ export function getRegionSoftMaskData(region, edgeFadePercent) {
   if (!texture || texture.destroyed) return null;
 
   const bounds = entry.boundsWorld;
-  const pixelsPerWorld = Math.max(1e-6, Number(entry.pixelsPerWorld) || 1);
+  const pixelsPerWorld = entry.pixelsPerWorld;
   const width = Math.max(1, Number(texture.width) || Number(texture.baseTexture?.width) || 1);
   const height = Math.max(1, Number(texture.height) || Number(texture.baseTexture?.height) || 1);
   const uvFromWorld =
@@ -6645,7 +6689,7 @@ function _renderSceneSuppressionSoftMaskSprite(
   if (!entry?.texture) return false;
 
   const bounds = entry.boundsWorld;
-  const ppw = Math.max(1e-6, entry.pixelsPerWorld || 1);
+  const ppw = entry.pixelsPerWorld;
   const matrix = new PIXI.Matrix(
     stageMatrix.a / ppw,
     stageMatrix.b / ppw,
@@ -6664,7 +6708,7 @@ function _renderSceneSuppressionSoftMaskSprite(
   spr.transform.setFromMatrix(matrix);
 
   try {
-    r.render(spr, { renderTexture: rt, clear });
+    renderTexturePass(r, spr, { renderTexture: rt, clear });
     return true;
   } catch (err) {
     logger.debug("FXMaster:", err);
@@ -6743,7 +6787,7 @@ function _renderSceneSuppressionHardRegion(rt, region, stageMatrix) {
   spr.height = Math.max(1, Number(rt.height) || 1);
 
   try {
-    r.render(spr, { renderTexture: rt, clear: false });
+    renderTexturePass(r, spr, { renderTexture: rt, clear: false });
   } catch (err) {
     logger.debug("FXMaster:", err);
   } finally {
@@ -6976,6 +7020,12 @@ function _matrixCacheKey(matrix) {
  */
 function _preserveObjectCacheKey(object, index) {
   if (!object) return `missing:${index}`;
+  const cacheable = typeof object === "object" || typeof object === "function";
+  let cached = cacheable ? _preservedObjectCacheKeys.get(object) : null;
+  if (!cached && cacheable) {
+    cached = { numbers: [], numberKeys: [], parts: null, key: null };
+    _preservedObjectCacheKeys.set(object, cached);
+  }
   const linked = fxmLinkedPlaceableFromDisplayObject(object);
   const document = linked?.document ?? object?.document ?? object?.level?.document ?? object?.level ?? null;
   const texture = object?.texture ?? object?.mesh?.texture ?? linked?.mesh?.texture ?? linked?.texture ?? null;
@@ -6985,30 +7035,208 @@ function _preserveObjectCacheKey(object, index) {
   try {
     const bounds = object.getBounds?.(false) ?? object.bounds ?? null;
     if (bounds) {
-      boundsKey = [
-        _numberCacheKey(bounds.x, 2),
-        _numberCacheKey(bounds.y, 2),
-        _numberCacheKey(bounds.width, 2),
-        _numberCacheKey(bounds.height, 2),
-      ].join(",");
+      const x = _preservedObjectNumberKey(cached, 0, bounds.x, 2);
+      const y = _preservedObjectNumberKey(cached, 1, bounds.y, 2);
+      const width = _preservedObjectNumberKey(cached, 2, bounds.width, 2);
+      const height = _preservedObjectNumberKey(cached, 3, bounds.height, 2);
+      boundsKey = `${x},${y},${width},${height}`;
     }
   } catch (err) {
     logger.debug("FXMaster:", err);
   }
 
-  const transformId = fxmDisplayObjectTransformSignature(object);
+  let transformId;
+  let nativeTransform = false;
+  let a, b, c, d, tx, ty;
+  let nativeObject = false;
+  try {
+    const prototype = Object.getPrototypeOf(object);
+    nativeObject = !!cached?.nativePrototype && cached.nativePrototype === prototype;
+    if (!nativeObject) {
+      const NativeMesh = globalThis.foundry?.canvas?.primary?.PrimarySpriteMesh;
+      nativeObject = typeof NativeMesh === "function" && prototype === NativeMesh.prototype;
+      if (nativeObject && cached) cached.nativePrototype = prototype;
+    }
+    nativeObject = nativeObject && object.children?.length === 0 && !object.mask && !object.filters?.length;
+  } catch {
+    nativeObject = false;
+  }
+  if (nativeObject) {
+    const matrix = object?.worldTransform ?? object?.transform?.worldTransform ?? null;
+    a = matrix?.a;
+    b = matrix?.b;
+    c = matrix?.c;
+    d = matrix?.d;
+    tx = matrix?.tx;
+    ty = matrix?.ty;
+    nativeTransform =
+      Number.isFinite(a) &&
+      Number.isFinite(b) &&
+      Number.isFinite(c) &&
+      Number.isFinite(d) &&
+      Number.isFinite(tx) &&
+      Number.isFinite(ty);
+    if (!nativeTransform) transformId = matrix ? matrixCacheKey({ a, b, c, d, tx, ty }) : "";
+  } else transformId = fxmDisplayObjectTransformSignature(object);
   const alpha = Number(object?.worldAlpha ?? object?.alpha ?? 1);
-  return [
-    document?.id ?? linked?.id ?? index,
-    document?.uuid ?? "",
-    object?.level?.id ?? linked?.level?.id ?? document?.level?.id ?? "",
-    textureKey,
-    transformId,
-    object?.visible === false ? 0 : 1,
-    object?.renderable === false ? 0 : 1,
-    _numberCacheKey(alpha, 3),
-    boundsKey,
-  ].join("~");
+  const id = document?.id ?? linked?.id ?? index;
+  const uuid = document?.uuid ?? "";
+  const levelId = object?.level?.id ?? linked?.level?.id ?? document?.level?.id ?? "";
+  const visible = object?.visible === false ? 0 : 1;
+  const renderable = object?.renderable === false ? 0 : 1;
+  const alphaKey = _preservedObjectNumberKey(cached, 4, alpha, 3);
+  if (
+    nativeTransform &&
+    cached &&
+    boundsKey !== "bounds" &&
+    !boundsKey.includes("NaN") &&
+    typeof textureKey === "string" &&
+    typeof id === "string" &&
+    typeof uuid === "string" &&
+    typeof levelId === "string"
+  ) {
+    const key = _nativePreservedObjectCacheKey(
+      cached,
+      id,
+      uuid,
+      levelId,
+      textureKey,
+      boundsKey,
+      alphaKey,
+      visible,
+      renderable,
+      a,
+      b,
+      c,
+      d,
+      tx,
+      ty,
+    );
+    if (key !== null) return key;
+  }
+  if (nativeTransform) transformId = matrixCacheKey({ a, b, c, d, tx, ty });
+  const previous = cached?.parts;
+  if (
+    previous &&
+    previous[0] === id &&
+    previous[1] === uuid &&
+    previous[2] === levelId &&
+    previous[3] === textureKey &&
+    previous[4] === transformId &&
+    previous[5] === visible &&
+    previous[6] === renderable &&
+    previous[7] === alphaKey &&
+    previous[8] === boundsKey
+  )
+    return cached.key;
+  const parts = [id, uuid, levelId, textureKey, transformId, visible, renderable, alphaKey, boundsKey];
+  const key = parts.join("~");
+  if (
+    cached &&
+    _preservedObjectIdentityCanCache(id) &&
+    _preservedObjectIdentityCanCache(uuid) &&
+    _preservedObjectIdentityCanCache(levelId)
+  ) {
+    cached.parts = parts;
+    cached.key = key;
+  }
+  return key;
+}
+
+/**
+ * Encode freshly validated native object inputs as a compact monotonic revision.
+ *
+ * @returns {string|null}
+ * @private
+ */
+function _nativePreservedObjectCacheKey(
+  cached,
+  id,
+  uuid,
+  levelId,
+  textureKey,
+  boundsKey,
+  alphaKey,
+  visible,
+  renderable,
+  a,
+  b,
+  c,
+  d,
+  tx,
+  ty,
+) {
+  let state = cached.native;
+  if (!state) {
+    if (_nativePreservedObjectSerial >= Number.MAX_SAFE_INTEGER) return null;
+    cached.native = state = { serial: ++_nativePreservedObjectSerial, revision: 0 };
+  }
+  if (
+    state.key &&
+    state.id === id &&
+    state.uuid === uuid &&
+    state.levelId === levelId &&
+    state.textureKey === textureKey &&
+    state.boundsKey === boundsKey &&
+    state.alphaKey === alphaKey &&
+    state.visible === visible &&
+    state.renderable === renderable &&
+    state.a === a &&
+    state.b === b &&
+    state.c === c &&
+    state.d === d &&
+    state.tx === tx &&
+    state.ty === ty
+  )
+    return state.key;
+  if (state.revision >= Number.MAX_SAFE_INTEGER) return null;
+  state.id = id;
+  state.uuid = uuid;
+  state.levelId = levelId;
+  state.textureKey = textureKey;
+  state.boundsKey = boundsKey;
+  state.alphaKey = alphaKey;
+  state.visible = visible;
+  state.renderable = renderable;
+  state.a = a;
+  state.b = b;
+  state.c = c;
+  state.d = d;
+  state.tx = tx;
+  state.ty = ty;
+  state.key = `native-object:${state.serial}:${++state.revision}`;
+  return state.key;
+}
+
+/**
+ * Restrict reusable identity fragments to primitive values without custom coercion.
+ *
+ * @param {*} value
+ * @returns {boolean}
+ * @private
+ */
+function _preservedObjectIdentityCanCache(value) {
+  const type = typeof value;
+  return value === null || (type !== "object" && type !== "function" && type !== "symbol");
+}
+
+/**
+ * Reuse numeric signature text while sampling the current value on every call.
+ *
+ * @param {object|null} cached
+ * @param {number} index
+ * @param {*} value
+ * @param {number} digits
+ * @returns {string}
+ * @private
+ */
+function _preservedObjectNumberKey(cached, index, value, digits) {
+  if (!cached || typeof value !== "number") return _numberCacheKey(value, digits);
+  if (cached.numbers[index] === value && cached.numberKeys[index] !== undefined) return cached.numberKeys[index];
+  const key = _numberCacheKey(value, digits);
+  cached.numbers[index] = value;
+  cached.numberKeys[index] = key;
+  return key;
 }
 
 /**
@@ -7183,8 +7411,9 @@ function _sceneAllowMaskCacheKey({ cssW, cssH, res, stageMatrix, suppressionEntr
       const surfaceState = getCanvasLiveLevelSurfaceState(canvas?.scene ?? null, {
         presynced: true,
         includeTransientFades: false,
+        cameraInvalidates: true,
       });
-      surfaceKey = surfaceState?.key ?? "";
+      surfaceKey = surfaceState?.__fxmasterSignatureKey ?? surfaceState?.key ?? "";
     } catch (err) {
       logger.debug("FXMaster:", err);
     }
@@ -7517,12 +7746,12 @@ function _buildSceneAllowWorldAtlasRT({ suppressionEntries = [], reuseRT = null 
     gfx.beginFill(0xffffff, 1.0);
     gfx.drawRect(bounds.x, bounds.y, bounds.width, bounds.height);
     gfx.endFill();
-    r.render(gfx, { renderTexture: rt, clear: true });
+    renderTexturePass(r, gfx, { renderTexture: rt, clear: true });
   } catch (err) {
     logger.debug("FXMaster:", err);
     try {
       gfx.clear();
-      r.render(gfx, { renderTexture: rt, clear: true });
+      renderTexturePass(r, gfx, { renderTexture: rt, clear: true });
     } catch (e) {
       logger.debug("FXMaster:", e);
     }
@@ -7569,6 +7798,33 @@ function _copyMatchingSceneAllowMask(target, cacheKey, sources) {
       renderTextureMatches(candidate, target.width, target.height, target.resolution || 1),
   );
   if (!source) return false;
+  if (!copyMaskRenderTexture(source, target)) return false;
+  target.__fxmasterSceneAllowMaskCacheKey = cacheKey;
+
+  return true;
+}
+
+/**
+ * Copy equal-sized mask pixels without repeating coverage rendering.
+ * @param {PIXI.RenderTexture} source
+ * @param {PIXI.RenderTexture} target
+ * @returns {boolean}
+ */
+export function copyMaskRenderTexture(source, target) {
+  if (
+    !source ||
+    !target ||
+    source === target ||
+    source.baseTexture === target.baseTexture ||
+    source.destroyed ||
+    source.baseTexture?.destroyed ||
+    !source.baseTexture?.valid ||
+    !target.baseTexture?.valid ||
+    target.destroyed ||
+    target.baseTexture.destroyed ||
+    !renderTextureMatches(source, target.width, target.height, target.resolution || 1)
+  )
+    return false;
   const sprite = (_tmpRTCopySprite ??= new PIXI.Sprite(PIXI.Texture.EMPTY));
   sprite.texture = source;
   sprite.position.set(0, 0);
@@ -7578,8 +7834,7 @@ function _copyMatchingSceneAllowMask(target, cacheKey, sources) {
   sprite.blendMode = PIXI.BLEND_MODES.NORMAL;
   sprite.filters = null;
   try {
-    canvas.app.renderer.render(sprite, { renderTexture: target, clear: true });
-    target.__fxmasterSceneAllowMaskCacheKey = cacheKey;
+    renderTexturePass(canvas.app.renderer, sprite, { renderTexture: target, clear: true });
 
     return true;
   } catch (err) {
@@ -7684,11 +7939,11 @@ export function buildSceneAllowMaskRT({
       scene.endFill();
     }
 
-    r.render(scene, { renderTexture: rt, clear: true });
+    renderTexturePass(r, scene, { renderTexture: rt, clear: true });
   } else {
     const { scene } = _getSceneAllowMaskGfx();
     scene.clear();
-    r.render(scene, { renderTexture: rt, clear: true });
+    renderTexturePass(r, scene, { renderTexture: rt, clear: true });
   }
 
   /** Apply each suppression region as an isolated mask so holes remain local to that region. */
@@ -7938,7 +8193,7 @@ export function subtractDynamicRingsFromRT(outRT, opts = {}) {
     try {
       t.mesh.blendMode = PIXI.BLEND_MODES.DST_OUT;
       t.mesh.worldAlpha = 1;
-      r.render(t.mesh, { renderTexture: outRT, clear: false, transform: M, skipUpdateTransform: false });
+      renderTexturePass(r, t.mesh, { renderTexture: outRT, clear: false, transform: M, skipUpdateTransform: false });
     } finally {
       t.mesh.blendMode = oldBM;
       t.mesh.worldAlpha = oldAlph;
@@ -7963,22 +8218,53 @@ export function paintDynamicRingsInto(outRT, opts = {}) {
       ? getTileOccludedTokens({ includeOffscreen })
       : null;
   const M = opts.transform ?? _maskRenderTextureMatrix(outRT);
-  for (const t of opts.tokens ?? collectBelowTokenMaskTokens()) {
+  const tokens = opts.tokens ?? collectBelowTokenMaskTokens();
+  const batch =
+    Number(game.release.generation) === 14 &&
+    PIXI.VERSION === "7.4.3" &&
+    !getMaskRenderTextureWorldAtlas(outRT) &&
+    _supportsLevelCoverBatchTarget(outRT) &&
+    outRT.width === r.screen.width &&
+    outRT.height === r.screen.height &&
+    !opts.shouldIncludeToken &&
+    Array.isArray(tokens)
+      ? (_tmpDynamicRingMaskBatch ??= new DynamicRingMaskBatch())
+      : null;
+  const counts = batch ? new Map() : null;
+  if (batch)
+    for (const token of tokens) {
+      if (token?.hasDynamicRing && token.mesh) counts.set(token.mesh, (counts.get(token.mesh) ?? 0) + 1);
+    }
+  const individual = (mesh) => {
+    const oldBM = mesh.blendMode;
+    const oldAlph = mesh.worldAlpha;
+    try {
+      mesh.blendMode = PIXI.BLEND_MODES.NORMAL;
+      mesh.worldAlpha = 1;
+      renderTexturePass(r, mesh, { renderTexture: outRT, clear: false, transform: M, skipUpdateTransform: false });
+    } finally {
+      mesh.blendMode = oldBM;
+      mesh.worldAlpha = oldAlph;
+    }
+  };
+  let group = [];
+  const flush = () => {
+    if (!group.length) return;
+    if (!batch.render(r, outRT, group, M)) for (const mesh of group) individual(mesh);
+    group = [];
+  };
+  for (const t of tokens) {
     if (!includeOffscreen && !_tokenIntersectsViewportForMask(t)) continue;
     if (!_tokenParticipatesInBelowTokenMask(t)) continue;
     if (!t?.mesh || !t?.hasDynamicRing) continue;
     if (opts.shouldIncludeToken && !opts.shouldIncludeToken(t)) continue;
     if (respectOcclusion && _isTokenOccludedByOverhead(t)) continue;
     if (excludedTokens?.has(t)) continue;
-    const oldBM = t.mesh.blendMode;
-    const oldAlph = t.mesh.worldAlpha;
-    try {
-      t.mesh.blendMode = PIXI.BLEND_MODES.NORMAL;
-      t.mesh.worldAlpha = 1;
-      r.render(t.mesh, { renderTexture: outRT, clear: false, transform: M, skipUpdateTransform: false });
-    } finally {
-      t.mesh.blendMode = oldBM;
-      t.mesh.worldAlpha = oldAlph;
+    if (batch && counts.get(t.mesh) === 1 && batch.canRenderMesh(r, t.mesh, outRT)) group.push(t.mesh);
+    else {
+      flush();
+      individual(t.mesh);
     }
   }
+  flush();
 }

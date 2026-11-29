@@ -552,7 +552,6 @@ export class FilterEffectsSceneManager {
    */
   #canDelegateSceneMasks(filters) {
     if (!canvas?.level || !filters?.length) return false;
-    if (!filters.every((filter) => isBelowTokensFilter(filter) || isBelowTilesFilter(filter))) return false;
     try {
       const compositor = CONFIG?.fxmaster?.getGlobalEffectsCompositor?.();
       if (compositor?.canPrepareSceneFilterStackMasks?.(filters) !== true) return false;
@@ -895,6 +894,7 @@ export class FilterEffectsSceneManager {
       ? getCanvasLiveLevelSurfaceState(canvas?.scene ?? null, {
           presynced: true,
           includeTransientFades: false,
+          cameraInvalidates: true,
         })
       : null;
     const overlaySignature = overlayState?.key ?? "";

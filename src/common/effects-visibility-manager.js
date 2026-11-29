@@ -300,7 +300,7 @@ function buildGroups({ kind, hidden, active }) {
   const groupMap = new Map();
 
   for (const [type, cls] of entries) {
-    const groupId = String(cls?.group ?? "misc");
+    const groupId = String(cls?.group || "other");
     const group = groupMap.get(groupId) ?? {
       id: groupId,
       label: `FXMASTER.Particles.Groups.${groupId.titleCase()}`,

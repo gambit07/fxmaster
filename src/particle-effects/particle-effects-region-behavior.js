@@ -1,3 +1,4 @@
+import { createRegionVisibilitySchema, getUneditableRegionEffects } from "../common/region-behavior.js";
 import {
   fxmReadRegionBehaviorRuntimeState,
   getRegionPlaceableOrDocumentAdapter,
@@ -5,51 +6,13 @@ import {
   normalizeDarknessActivationRange,
 } from "../utils.js";
 import { packageId } from "../constants.js";
-import {
-  applyLegacyRangeTolerance,
-  createRegionNumberField,
-  RegionSoundSelectionField,
-} from "../utils/region-schema.js";
+import { createRegionEffectParameterSchema } from "../utils/region-schema.js";
 import { buildRegionEffectUid, promoteEffectStackUids } from "../common/effect-stack.js";
 import { reconcileParticleBackgroundState } from "./backgrounds/background-state.js";
 
 export class ParticleRegionBehaviorType extends foundry.data.regionBehaviors.RegionBehaviorType {
-  static LOCALIZATION_PREFIXES = ["FXMASTER.Regions.Particle"];
-
   static defineSchema() {
-    const schema = {};
-
-    schema.events = this._createEventsField({
-      events: [CONST.REGION_EVENTS.TOKEN_ENTER, CONST.REGION_EVENTS.TOKEN_EXIT],
-    });
-
-    schema._elev_gateMode = new foundry.data.fields.StringField({
-      required: false,
-      nullable: true,
-      initial: "none",
-      choices: {
-        none: "FXMASTER.Regions.ElevationVisibility.None",
-        pov: "FXMASTER.Regions.ElevationVisibility.POV",
-        targets: "FXMASTER.Regions.ElevationVisibility.Targets",
-      },
-      label: "FXMASTER.Regions.ElevationVisibility.Label",
-      localize: true,
-    });
-
-    const tokenIdField = new foundry.data.fields.StringField({ required: false, nullable: true });
-    schema._elev_tokenTargets = new foundry.data.fields.SetField(tokenIdField, {
-      required: false,
-      nullable: true,
-      label: "FXMASTER.Regions.ElevationVisibility.TokenTargets",
-      localize: true,
-    });
-
-    schema._elev_gmAlwaysVisible = new foundry.data.fields.BooleanField({
-      required: false,
-      initial: false,
-      label: "FXMASTER.Regions.ElevationVisibility.AlwaysVisibleForGM",
-      localize: true,
-    });
+    const schema = createRegionVisibilitySchema(this, { explicitGMNullable: false });
 
     /**
      * Region-only: edge fade for particle effects near the region boundary.
@@ -82,111 +45,7 @@ export class ParticleRegionBehaviorType extends foundry.data.regionBehaviors.Reg
         label: `${game.i18n.localize("FXMASTER.Common.Enable")} ${game.i18n.localize(cls.label)}`,
       });
 
-      for (const [param, cfg] of Object.entries(cls.parameters)) {
-        if (cfg?.sceneOnly) continue;
-        let FieldClass = foundry.data.fields.StringField;
-        const opts = {
-          required: false,
-          nullable: true,
-          initial: cfg.value,
-          label: cfg.label,
-        };
-
-        if (cfg.type === "range" || cfg.type === "number") {
-          FieldClass = foundry.data.fields.NumberField;
-          if (cfg.min !== undefined) opts.min = cfg.min;
-          if (cfg.max !== undefined) opts.max = cfg.max;
-          if (cfg.step !== undefined) opts.step = cfg.step;
-          applyLegacyRangeTolerance(opts, cfg);
-        } else if (cfg.type === "range-dual") {
-          schema[`${type}_${param}_min`] = new foundry.data.fields.StringField({
-            required: false,
-            nullable: true,
-            initial: String(cfg.value?.min ?? cfg.min ?? 0),
-            label: cfg.minLabel ?? cfg.label,
-            localize: true,
-          });
-          schema[`${type}_${param}_max`] = new foundry.data.fields.StringField({
-            required: false,
-            nullable: true,
-            initial: String(cfg.value?.max ?? cfg.max ?? 1),
-            label: cfg.maxLabel ?? cfg.label,
-            localize: true,
-          });
-          continue;
-        } else if (cfg.type === "color") {
-          FieldClass = foundry.data.fields.ColorField;
-          Object.assign(opts, { initial: cfg.value.value });
-        }
-
-        if (cfg.type === "color") {
-          schema[`${type}_${param}_apply`] = new foundry.data.fields.BooleanField({
-            required: false,
-            initial: Boolean(cfg.value?.apply),
-            label: "FXMASTER.Params.Tint",
-            localize: true,
-          });
-
-          schema[`${type}_${param}`] = new foundry.data.fields.ColorField({
-            required: false,
-            nullable: true,
-            initial: cfg.value?.value ?? "#ffffff",
-            label: cfg.label,
-          });
-          continue;
-        } else if (cfg.type === "boolean" || cfg.type === "checkbox") {
-          FieldClass = foundry.data.fields.BooleanField;
-          opts.nullable = false;
-          opts.initial = !!cfg.value;
-        } else if (cfg.type === "multi-select") {
-          if (param === "soundFxManualSoundIds") {
-            schema[`${type}_${param}`] = new RegionSoundSelectionField("particle", type, {
-              required: false,
-              nullable: true,
-              initial: cfg.value,
-              label: cfg.label,
-              localize: true,
-            });
-            continue;
-          }
-          const elementField = new foundry.data.fields.StringField({
-            required: false,
-            choices: cfg.options ?? {},
-            label: cfg.label,
-            localize: true,
-          });
-          schema[`${type}_${param}`] = new foundry.data.fields.SetField(elementField, {
-            required: false,
-            nullable: true,
-            initial: cfg.value,
-            label: cfg.label,
-            localize: true,
-          });
-          continue;
-        } else if (cfg.type === "select") {
-          schema[`${type}_${param}`] = new foundry.data.fields.StringField({
-            required: false,
-            nullable: true,
-            initial: cfg.value,
-            choices: cfg.options ?? {},
-            label: cfg.label,
-            localize: true,
-          });
-          continue;
-        } else if (cfg.type === "number-infinity") {
-          schema[`${type}_${param}`] = new foundry.data.fields.StringField({
-            required: false,
-            nullable: true,
-            initial: "",
-            label: cfg.label,
-            localize: true,
-          });
-          continue;
-        }
-
-        schema[`${type}_${param}`] =
-          FieldClass === foundry.data.fields.NumberField ? createRegionNumberField(opts, cfg) : new FieldClass(opts);
-      }
+      Object.assign(schema, createRegionEffectParameterSchema(type, cls.parameters, "particle"));
     }
 
     return schema;
@@ -224,7 +83,8 @@ export class ParticleRegionBehaviorType extends foundry.data.regionBehaviors.Reg
     const system = this.toObject();
     const prevFX = this.parent.getFlag(packageId, "particleEffects") ?? {};
 
-    const nextFX = Object.entries({ ...CONFIG.fxmaster.legacyParticleEffects, ...CONFIG.fxmaster.particleEffects })
+    const registry = { ...CONFIG.fxmaster.legacyParticleEffects, ...CONFIG.fxmaster.particleEffects };
+    const nextFX = Object.entries(registry)
       .filter(([type]) => system[`${type}_enabled`])
       .reduce((map, [type, cls]) => {
         const opts = {};
@@ -257,7 +117,7 @@ export class ParticleRegionBehaviorType extends foundry.data.regionBehaviors.Reg
         if (state) definition.state = state;
         map[type] = definition;
         return map;
-      }, {});
+      }, getUneditableRegionEffects(prevFX, registry, system));
 
     let changedAny = false;
 
@@ -265,7 +125,7 @@ export class ParticleRegionBehaviorType extends foundry.data.regionBehaviors.Reg
     const diff2 = foundry.utils.diffObject(nextFX, prevFX);
     if (!foundry.utils.isEmpty(diff1) || !foundry.utils.isEmpty(diff2)) {
       if (game.user.isGM) {
-        if (Object.keys(nextFX).length) await resetFlag(this.parent, "particleEffects", nextFX);
+        if (Object.keys(nextFX).length) await resetFlag(this.parent, "particleEffects", { ...nextFX });
         else await this.parent.unsetFlag(packageId, "particleEffects");
 
         const regionId = this.parent?.parent?.id ?? this.parent?.region?.id ?? null;

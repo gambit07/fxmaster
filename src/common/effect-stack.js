@@ -1,6 +1,6 @@
 import { packageId } from "../constants.js";
 import { logger } from "../logger.js";
-import { compositeGridInFxStack } from "../settings-access.js";
+import { compositeGridInFxStack, includeFoundryFogInFxStack } from "../settings-access.js";
 import { getSceneRegionDocuments } from "../utils/compat.js";
 import { collectionValues } from "../utils/object.js";
 import { fxmGetRegionBehaviorEffectDefinitions } from "../utils/foundry-public.js";
@@ -11,6 +11,7 @@ const SUPPRESS_SCENE_PARTICLES = `${packageId}.suppressSceneParticles`;
 const SUPPRESS_SCENE_FILTERS = `${packageId}.suppressSceneFilters`;
 const SUPPRESSION_LEGACY_ORDER = 2000;
 export const FOUNDRY_GRID_STACK_UID = "scene:grid:foundry";
+export const FOUNDRY_FOG_STACK_UID = "scene:fog:foundry";
 const LEGACY_SOURCE_ORDER = {
   "particle:belowDarkness": 100,
   "particle:aboveDarkness": 200,
@@ -182,6 +183,70 @@ function buildFoundryGridStackRow(scene, full = true) {
   };
 }
 
+/** Collect tile restrictions and optional native fog without modifying source documents. */
+function collectNativeStackRows(scene, full) {
+  const rows = [];
+  if (includeFoundryFogInFxStack()) {
+    const label = game.i18n.localize("FXMASTER.Layers.FoundryFog");
+    rows.push({
+      uid: FOUNDRY_FOG_STACK_UID,
+      kind: "fog",
+      scope: "scene",
+      source: "scene",
+      sourceLabel: game.i18n.localize("FXMASTER.Layers.SourceScene"),
+      ownerId: scene.id,
+      effectId: "foundry-fog",
+      effectType: "fog",
+      options: {},
+      legacyOrder: 3000,
+      discoveryIndex: -1,
+      ...(full
+        ? { label, ownerLabel: scene.name, icon: "fas fa-cloud", kindLabel: label, effectTypeLabel: label }
+        : {}),
+    });
+  }
+  for (const tile of collectionValues(scene.tiles)) {
+    const isFlagEnabled = (key) =>
+      [true, 1, "true", "1"].includes(tile.getFlag?.(packageId, key) ?? tile.flags?.[packageId]?.[key]);
+    const particles = tile.restrictions?.weather === true || isFlagEnabled("restrictsParticles");
+    const filters = tile.restrictions?.weather === true || isFlagEnabled("restrictsFilters");
+    if ((!particles && !filters) || tile.hidden) continue;
+    const label = game.i18n.localize(
+      particles && filters
+        ? "FXMASTER.Layers.RestrictsFiltersAndParticles"
+        : filters
+        ? "FXMASTER.Layers.RestrictsFilters"
+        : "FXMASTER.Layers.RestrictsParticles",
+    );
+    const ownerLabel = tile.name || tile.texture?.src?.split("/").pop() || tile.id;
+    rows.push({
+      uid: `tile:weather:${tile.id}`,
+      kind: "weather",
+      scope: "tile",
+      source: "tile",
+      ownerId: tile.id,
+      effectId: tile.id,
+      effectType: "weather",
+      particles,
+      filters,
+      options: {},
+      legacyOrder: 2500,
+      discoveryIndex: rows.length,
+      ...(full
+        ? {
+            label,
+            ownerLabel,
+            icon: "fas fa-ban",
+            sourceLabel: game.i18n.localize("FXMASTER.Layers.SourceTile"),
+            kindLabel: game.i18n.localize("FXMASTER.Layers.KindRestriction"),
+            effectTypeLabel: label,
+          }
+        : {}),
+    });
+  }
+  return rows;
+}
+
 /**
  * Return whether a suppression stack kind affects a scene-effect pipeline.
  *
@@ -204,6 +269,7 @@ export function suppressionKindAffectsPipeline(suppressionKind, pipelineKind) {
 export function parseEffectUid(uid) {
   if (typeof uid !== "string") return null;
   const parts = uid.split(":");
+  if (parts[0] === "tile" && parts[1] === "weather") return { scope: "tile", kind: "weather", ownerId: parts[2] };
   if (parts[0] === "scene" && parts.length >= 3) {
     const [, kind, ...rest] = parts;
     return { scope: "scene", kind, effectId: rest.join(":") };
@@ -285,7 +351,7 @@ export async function promoteEffectStackUids(uids, scene = canvas?.scene ?? null
   const promotedEffects = promoted.filter((uid) => rowByUid.get(uid)?.kind !== "suppression");
   const remaining = current.filter((uid) => !promotedSet.has(uid));
   const leadingSuppression = [];
-  while (remaining.length && rowByUid.get(remaining[0])?.kind === "suppression")
+  while (remaining.length && ["suppression", "weather", "fog"].includes(rowByUid.get(remaining[0])?.kind))
     leadingSuppression.push(remaining.shift());
   const next = [...promotedSuppression, ...leadingSuppression, ...promotedEffects, ...remaining];
 
@@ -325,7 +391,7 @@ function getSuppressionBehaviorRowInfo(behavior) {
     return {
       suppressionKind: "filters",
       labelKey: "FXMASTER.Layers.SuppressSceneFilters",
-      icon: "fas fa-ban",
+      icon: "fas fa-cloud-slash",
       behaviorType: SUPPRESS_SCENE_FILTERS,
     };
   }
@@ -482,7 +548,7 @@ export function collectEnabledEffectRows(scene = canvas?.scene ?? null) {
         });
       }
 
-      const particleDefs = fxmGetRegionBehaviorEffectDefinitions(behavior, "particle");
+      const particleDefs = fxmGetRegionBehaviorEffectDefinitions(behavior, "particle", { includeUnavailable: true });
       for (const [effectId, info] of Object.entries(particleDefs)) {
         const type = String(effectId);
         const uid = buildRegionEffectUid("particle", regionDoc.id, behavior.id, effectId);
@@ -511,7 +577,7 @@ export function collectEnabledEffectRows(scene = canvas?.scene ?? null) {
         });
       }
 
-      const filterDefs = fxmGetRegionBehaviorEffectDefinitions(behavior, "filter");
+      const filterDefs = fxmGetRegionBehaviorEffectDefinitions(behavior, "filter", { includeUnavailable: true });
       for (const [effectId, info] of Object.entries(filterDefs)) {
         const type = String(info?.type ?? effectId);
         const uid = buildRegionEffectUid("filter", regionDoc.id, behavior.id, effectId);
@@ -541,6 +607,7 @@ export function collectEnabledEffectRows(scene = canvas?.scene ?? null) {
     }
   }
 
+  for (const row of collectNativeStackRows(scene, true)) pushRow(row);
   if (compositeGridInFxStack()) pushRow(buildFoundryGridStackRow(scene, true));
 
   return rows;
@@ -569,6 +636,7 @@ export function collectEnabledEffectRenderRows(scene = canvas?.scene ?? null) {
   for (const [effectId, info] of Object.entries(sceneEffects)) {
     if (!info || typeof info !== "object" || !info.type) continue;
     const type = String(info.type);
+    if (!Object.hasOwn(CONFIG.fxmaster.particleEffects, type)) continue;
     const layerLevel = getLayerLevel(type, info?.options ?? {});
     pushRow({
       uid: buildSceneEffectUid("particle", effectId),
@@ -588,6 +656,7 @@ export function collectEnabledEffectRenderRows(scene = canvas?.scene ?? null) {
   for (const [effectId, info] of Object.entries(sceneFilters)) {
     if (!info || typeof info !== "object" || !info.type) continue;
     const type = String(info.type);
+    if (!Object.hasOwn(CONFIG.fxmaster.filterEffects, type)) continue;
     pushRow({
       uid: buildSceneEffectUid("filter", effectId),
       kind: "filter",
@@ -678,6 +747,7 @@ export function collectEnabledEffectRenderRows(scene = canvas?.scene ?? null) {
     }
   }
 
+  for (const row of collectNativeStackRows(scene, false)) pushRow(row);
   if (compositeGridInFxStack()) pushRow(buildFoundryGridStackRow(scene, false));
 
   return rows;
@@ -703,6 +773,7 @@ function sortEffectRowsInStackOrder(rows, scene = canvas?.scene ?? null) {
 
   const defaultIndex = (row) => {
     if (storedIndex.has(row.uid)) return storedIndex.get(row.uid);
+    if (row?.kind === "weather") return -900 + (row.discoveryIndex ?? 0) / 1000;
     if (row?.kind === "suppression") return -1000 + (row.discoveryIndex ?? 0) / 1000;
     return maxStored + (1000 - (row.legacyOrder ?? 0)) + (row.discoveryIndex ?? 0) / 1000;
   };

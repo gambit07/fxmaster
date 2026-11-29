@@ -1,3 +1,8 @@
+import {
+  hasStandardNativeMeshMethods,
+  hasStandardNativeBatchPlugin,
+  appendNativeMeshRenderState,
+} from "./native-render-state.js";
 /** Reuse borrowed binary masks while their ordered source state remains identical within one frame. */
 export class SurfaceMaskReuse {
   /** @param {object} owner */
@@ -54,16 +59,17 @@ export class SurfaceMaskReuse {
     const Shader = globalThis.foundry?.canvas?.rendering?.shaders?.PrimaryBaseSamplerShader;
     const ImageResource = globalThis.PIXI?.ImageResource;
     const ImageBitmapResource = globalThis.PIXI?.ImageBitmapResource;
-    if (!renderer || !Mesh || !Shader || (!ImageResource && !ImageBitmapResource) || !this.#usable(texture))
-      return null;
-    const plugin = renderer.plugins?.[Shader.classPluginName];
+    const CompressedTextureResource = globalThis.PIXI?.CompressedTextureResource;
     if (
-      !plugin ||
-      plugin.render !== PIXI.BatchRenderer.prototype.render ||
-      plugin._preRenderBatch !== Shader._preRenderBatch ||
-      plugin._packInterleavedGeometry !== Shader._packInterleavedGeometry
+      !renderer ||
+      !Mesh ||
+      !Shader ||
+      (!ImageResource && !ImageBitmapResource && !CompressedTextureResource) ||
+      !this.#usable(texture)
     )
       return null;
+    const plugin = renderer.plugins?.[Shader.classPluginName];
+    if (!hasStandardNativeBatchPlugin(plugin, Shader)) return null;
     const filter = this.owner?._binaryMaskFilter;
     const scratch = this.owner?._surfaceMaskScratchRT;
     const list = this.owner?._surfaceMaskRenderList;
@@ -151,11 +157,29 @@ export class SurfaceMaskReuse {
       const base = source?.baseTexture;
       const shader = object?.shader;
       const resource = base?.resource;
+      const compressed = !!(CompressedTextureResource && resource?.constructor === CompressedTextureResource);
+      const levels = compressed ? resource._levelBuffers : null;
       const staticImage =
         resource &&
         !resource.destroyed &&
         ((ImageResource && resource.constructor === ImageResource) ||
-          (ImageBitmapResource && resource.constructor === ImageBitmapResource));
+          (ImageBitmapResource && resource.constructor === ImageBitmapResource) ||
+          (compressed &&
+            Number.isFinite(resource.format) &&
+            Number.isInteger(resource.levels) &&
+            resource.levels > 0 &&
+            resource.levels <= 32 &&
+            Array.isArray(levels) &&
+            levels.length === resource.levels &&
+            levels.every(
+              (level) =>
+                ArrayBuffer.isView(level?.levelBuffer) &&
+                level.levelBuffer.byteLength > 0 &&
+                Number.isFinite(level.levelWidth) &&
+                level.levelWidth > 0 &&
+                Number.isFinite(level.levelHeight) &&
+                level.levelHeight > 0,
+            )));
       if (
         object?.constructor !== Mesh ||
         object.destroyed ||
@@ -174,20 +198,11 @@ export class SurfaceMaskReuse {
         object.filters?.length ||
         object.cullArea ||
         object.blendMode !== PIXI.BLEND_MODES.NORMAL ||
-        object.render !== PIXI.Container.prototype.render ||
-        object._render !== Mesh.prototype._render ||
-        object._renderWithCulling !== Mesh.prototype._renderWithCulling ||
-        object.getBounds !== Mesh.prototype.getBounds ||
-        object.calculateBounds !== Mesh.prototype.calculateBounds ||
-        object.calculateVertices !== Mesh.prototype.calculateVertices ||
-        object.calculateTrimmedVertices !== Mesh.prototype.calculateTrimmedVertices ||
-        object.updateUvs !== Mesh.prototype.updateUvs ||
-        object._updateBatchData !== Mesh.prototype._updateBatchData
+        !hasStandardNativeMeshMethods(object, false, true)
       )
         return null;
       const world = object.worldTransform;
-      const occluded = object._occlusionState;
-      if (!world || !occluded) return null;
+      if (!world) return null;
       state.push(
         object,
         source,
@@ -219,17 +234,24 @@ export class SurfaceMaskReuse {
         object.tint,
         object.anchor?.x,
         object.anchor?.y,
-        object._paddingX,
-        object._paddingY,
         shader,
-        object.unoccludedAlpha,
-        object.occludedAlpha,
-        object._occlusionElevation,
-        occluded.fade,
-        occluded.radial,
-        occluded.vision,
-        occluded.surface,
       );
+      if (!appendNativeMeshRenderState(state, object)) return null;
+      if (compressed) {
+        state.push(resource.format, resource.levels, resource.isPremultiplied, levels);
+        for (const level of levels) {
+          state.push(
+            level,
+            level.levelID,
+            level.levelWidth,
+            level.levelHeight,
+            level.levelBuffer,
+            level.levelBuffer.buffer,
+            level.levelBuffer.byteOffset,
+            level.levelBuffer.byteLength,
+          );
+        }
+      }
       for (const rect of [source.frame, source.orig, source.trim]) {
         state.push(rect?.x, rect?.y, rect?.width, rect?.height);
       }

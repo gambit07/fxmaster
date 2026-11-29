@@ -1,3 +1,4 @@
+import { FXMasterProgramFilter } from "../../filter-effects/effect-program.js";
 import {
   particleBackgroundMonotonicNow,
   particleBackgroundNow,
@@ -48,7 +49,6 @@ uniform vec2 uRainSheetPreviousBasis;
 uniform float uRainSheetBasisBlend;
 uniform vec2 uRainSheetTravel;
 uniform vec2 uRainSheetPreviousTravel;
-uniform mat3 uCssToWorld;
 uniform vec3 uColor;
 uniform vec3 uRainTint;
 uniform float uRainTintEnabled;
@@ -301,7 +301,7 @@ void main() {
     return;
   }
 
-  vec2 world = (uCssToWorld * vec3(vCssCoord, 1.0)).xy;
+  vec2 world = vCssCoord;
   float grid = max(1.0, uGridSize);
   vec2 p = world / grid;
   float fillVariation = clamp(uFillVariation, 0.0, 1.0);
@@ -673,7 +673,9 @@ export class RainBackgroundSurface extends ParticleAccumulationBackgroundSurface
     if (this._destroyed) return;
     const source = rainBackgroundFragmentShader(rawOptions);
     if (this._rainShaderSource !== source) {
-      this.filter.program = PIXI.Program.from(this.constructor.vertexShader, source);
+      this.filter.program = FXMasterProgramFilter.registerProgram(
+        PIXI.Program.from(this.constructor.vertexShader, source),
+      );
       this._rainShaderSource = source;
     }
     const tint = unwrapParticleBackgroundOption(rawOptions.tint);

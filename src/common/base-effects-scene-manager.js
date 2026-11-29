@@ -1,12 +1,21 @@
+import { getRenderedOcclusionState, getRenderedHoverFadeState } from "../utils/native-render-state.js";
+import {
+  displayObjectHasVisiblePixels as displayObjectContributesVisiblePixels,
+  resolveLiveSurfaceDisplayObject as sharedResolveLiveSurfaceDisplayObject,
+  destroyTextureDeferred as destroyRenderTextureDeferred,
+} from "../utils/canvas-helpers.js";
 import { packageId } from "../constants.js";
 import { logger } from "../logger.js";
+import { getRenderTexturePassFailureRevision } from "../utils/render-texture-pass.js";
 import { renderTextureMatches } from "../utils/render-textures.js";
+import { SurfaceContentPlan } from "../utils/surface-content-plan.js";
 import { applyRegionBehaviorsToOverheadLevels } from "../settings-access.js";
 import {
   buildSceneAllowMaskRT,
   clearMaskRenderTextureMetadata,
   clearSceneSuppressionSoftMaskCache,
   copyMaskRenderTextureMetadata,
+  copyMaskRenderTexture,
   getMaskRenderTextureWorldAtlas,
   isMaskRenderTextureWorldAtlas,
   coalesceNextFrame,
@@ -27,6 +36,7 @@ import {
   syncCanvasLiveLevelSurfaceState,
   repaintTokensMaskInto,
   repaintTilesMaskInto,
+  collectBelowTokenMaskTokens,
   buildBelowTokenMaskCoverageSignature,
   buildBelowTileMaskCoverageSignature,
   createTileMaskSelection,
@@ -47,7 +57,7 @@ import {
   fxmLevelIsAbove,
   fxmLevelTop,
   fxmResolveLevelIdsFromConfiguredSources,
-  fxmCollectComparableSourcePaths,
+  fxmGetComparableSourcePathResult,
   fxmCreateSourcePathContext,
   fxmReadDocumentSnapshotValue,
   fxmDocumentId,
@@ -55,33 +65,35 @@ import {
   fxmGetPrimaryTileMeshes,
   fxmPrimaryCanvasObjectIsLive,
   fxmLinkedPlaceableFromDisplayObject,
-  fxmGetPublicHoverFadeState,
   fxmIsCanvasLevelTexture,
   getDefinedSurfaceFootprintRegionsForLevel,
 } from "../utils.js";
 
-/** @type {Map<string, { objects: PIXI.DisplayObject[], lastUsed: number }>} */
+/**
+ * @type {Map<string, { objects: PIXI.DisplayObject[], scene: object, primary: object, levelPlan: object, levelTextures: PIXI.DisplayObject[], tileMeshes: PIXI.DisplayObject[], sourceResults: Map<object, object>, lastUsed: number }>}
+ */
 let _upperSurfaceObjectsPersistentCache = new Map();
 let _upperSurfaceObjectsPersistentCacheTick = 0;
+let _upperSurfaceObjectsPersistentViewKey = null;
+let _upperSurfaceObjectsPersistentViewChangedAt = null;
+/**
+ * @type {WeakMap<object|Function, Array<*>>}
+ */
+let _upperSurfaceOwnerLinkSnapshots = new WeakMap();
+/**
+ * @type {WeakMap<Set<string>, {values:string[],key:string}>}
+ */
+let _tileOwnershipSequenceKeys = new WeakMap();
 const UPPER_SURFACE_OBJECTS_PERSISTENT_CACHE_MAX = 96;
+const _suppressionSurfaceContent = new SurfaceContentPlan();
 
 const SUPPRESS_WEATHER = "suppressWeather";
 const SUPPRESS_SCENE_PARTICLES = `${packageId}.suppressSceneParticles`;
 const SUPPRESS_SCENE_FILTERS = `${packageId}.suppressSceneFilters`;
-
-/**
- * Recursively collect comparable source paths from an arbitrary value.
- *
- * @param {*} value
- * @param {Set<string>} output
- * @param {Set<object>} [seen]
- * @param {object|null} [context]
- * @returns {void}
- * @private
- */
-function collectComparableSourcePaths(value, output, seen = new Set(), context = null) {
-  fxmCollectComparableSourcePaths(value, output, seen, context);
-}
+const NATIVE_TILE_DOCUMENT_CLASS = globalThis.foundry?.documents?.TileDocument ?? null;
+const NATIVE_TILE_INCLUDED_IN_LEVEL = NATIVE_TILE_DOCUMENT_CLASS?.prototype?.includedInLevel ?? null;
+const NATIVE_CANVAS_CLASS = globalThis.foundry?.canvas?.Canvas ?? null;
+const NATIVE_CANVAS_LEVEL_INFERENCE = NATIVE_CANVAS_CLASS?.prototype?.inferLevelFromElevation ?? null;
 
 /**
  * Normalize the scene Level collection into an array.
@@ -271,9 +283,9 @@ function getLevelIdsCacheKey(levelIds) {
 }
 
 /**
- * Build a persistent cache key for upper-Level preservation object lists.
+ * Build a persistent cache key for upper-Level preservation object lists in the current view.
  *
- * The collected display objects are stable across frames unless Level visibility, hover reveal, controlled-token reveal, protected Levels, or the active scene changes. Cache misses still rebuild through the existing correctness path.
+ * The collected display objects are stable across frames unless Level visibility, hover reveal, controlled-token reveal, protected Levels, or the active scene changes. Cache misses still rebuild through the existing correctness path. Changing views omit persistent validation-input recording until a later ticker frame keeps the same view. Stationary views retain full live-surface signature inspection.
  *
  * @param {any|null|undefined} targetLevel
  * @param {Set<string>|null|undefined} protectedLevelIds
@@ -282,15 +294,36 @@ function getLevelIdsCacheKey(levelIds) {
  * @private
  */
 function upperSurfaceObjectsPersistentCacheKey(targetLevel, protectedLevelIds, context = null) {
-  if (!targetLevel?.id || !canvas?.level) return null;
+  if (!targetLevel?.id || !canvas?.level || context?.syncedLiveLevelSurfaceState !== true) return null;
 
   const surfaceKey = getSuppressionLiveSurfaceStateKey(context);
+  if (!surfaceKey) return null;
+  const viewport = getCssViewportMetrics();
+  const cameraKey = matrixCacheKey(rawStageMatrix());
+  const viewKey = `${canvas?.scene?.id ?? "scene"}:${canvas.level.id ?? ""}:${viewport.key}:${cameraKey}`;
+  const frameTime = Number(canvas?.app?.ticker?.lastTime ?? Number.NaN);
+
+  /** Release preservation entries for camera positions outside the current view. */
+  if (_upperSurfaceObjectsPersistentViewKey !== viewKey) {
+    const hadView = _upperSurfaceObjectsPersistentViewKey !== null;
+    _upperSurfaceObjectsPersistentCache.clear();
+    _upperSurfaceObjectsPersistentViewKey = viewKey;
+    _upperSurfaceObjectsPersistentViewChangedAt = hadView && Number.isFinite(frameTime) ? frameTime : null;
+  }
+
+  /** Rebuild moving views without recording validation inputs for a discarded camera snapshot. */
+  if (Number.isFinite(frameTime) && _upperSurfaceObjectsPersistentViewChangedAt === frameTime) {
+    context.recordPersistentSurfaceInputs = false;
+    return null;
+  }
 
   return [
     canvas?.scene?.id ?? "scene",
     targetLevel.id,
     getLevelIdsCacheKey(protectedLevelIds),
-    surfaceKey ?? "surface-state-unavailable",
+    viewport.key,
+    cameraKey,
+    surfaceKey,
   ].join("::");
 }
 
@@ -314,8 +347,9 @@ function getSuppressionLiveSurfaceStateKey(context = null) {
     const surfaceState = getCanvasLiveLevelSurfaceState(scene, {
       presynced: true,
       includeTransientFades: false,
+      cameraInvalidates: true,
     });
-    const key = surfaceState?.key ?? null;
+    const key = surfaceState?.__fxmasterSignatureKey ?? surfaceState?.key ?? null;
     if (context && typeof key === "string") context.liveSurfaceState = { scene, level, key };
     return key;
   } catch (err) {
@@ -325,20 +359,94 @@ function getSuppressionLiveSurfaceStateKey(context = null) {
 }
 
 /**
- * Get a cached upper-surface object list when every referenced DisplayObject is still live.
+ * Copy shared suppression inputs before adding refresh-specific entries.
+ *
+ * @param {object|null} context
+ * @param {string} field
+ * @param {string} sharedField
+ * @returns {Map|null}
+ * @private
+ */
+function getWritableSuppressionSurfaceInputs(context, field, sharedField) {
+  const inputs = context?.[field];
+  if (!inputs) return null;
+  if (!context[sharedField]) return inputs;
+  context[field] = new Map(inputs);
+  context[sharedField] = false;
+  return context[field];
+}
+
+/**
+ * Share validated suppression inputs until additional entries require a private copy.
+ *
+ * @param {object|null} context
+ * @param {string} field
+ * @param {string} sharedField
+ * @param {Map} inputs
+ * @returns {void}
+ * @private
+ */
+function shareSuppressionSurfaceInputs(context, field, sharedField, inputs) {
+  const current = context?.[field];
+  if (!current || !inputs.size || current === inputs) return;
+  if (!current.size) {
+    context[field] = inputs;
+    context[sharedField] = true;
+    return;
+  }
+  const writable = getWritableSuppressionSurfaceInputs(context, field, sharedField);
+  for (const [source, value] of inputs) writable.set(source, value);
+}
+
+/**
+ * Validate cached surface identities, artwork sources and Level ownership inputs before reuse.
  *
  * @param {string|null} key
+ * @param {object|null} [context]
  * @returns {PIXI.DisplayObject[]|null}
  * @private
  */
-function getCachedPersistentUpperSurfaceObjects(key) {
+function getCachedPersistentUpperSurfaceObjects(key, context = null) {
   if (!key) return null;
   const cached = _upperSurfaceObjectsPersistentCache.get(key) ?? null;
   if (!cached) return null;
-  if (!Array.isArray(cached.objects) || cached.objects.some((object) => !object || object.destroyed)) {
+  const levelPlan = fxmGetLevelTexturePlan(canvas?.scene ?? null);
+  const levelTextures = getSuppressionContextLevelTextures(context);
+  const tileMeshes = getSuppressionContextTileMeshes(context);
+  if (
+    cached.scene !== canvas?.scene ||
+    cached.primary !== canvas?.primary ||
+    cached.levelPlan !== levelPlan ||
+    !Array.isArray(cached.objects) ||
+    cached.objects.some((object) => !fxmPrimaryCanvasObjectIsLive(object)) ||
+    cached.levelTextures.length !== levelTextures.length ||
+    cached.levelTextures.some((object, index) => object !== levelTextures[index]) ||
+    cached.tileMeshes.length !== tileMeshes.length ||
+    cached.tileMeshes.some((object, index) => object !== tileMeshes[index])
+  ) {
     _upperSurfaceObjectsPersistentCache.delete(key);
     return null;
   }
+  for (const [source, result] of cached.sourceResults) {
+    if (fxmGetComparableSourcePathResult(source, context?.sourcePathContext) !== result) {
+      _upperSurfaceObjectsPersistentCache.delete(key);
+      return null;
+    }
+  }
+  for (const [source, links] of cached.surfaceOwnerLinks) {
+    if (
+      source.object !== links[0] ||
+      source.placeable !== links[1] ||
+      source.level !== links[2] ||
+      source.levels !== links[3] ||
+      source.document !== links[4]
+    ) {
+      _upperSurfaceObjectsPersistentCache.delete(key);
+      return null;
+    }
+  }
+  shareSuppressionSurfaceInputs(context, "surfaceSourceResults", "surfaceSourceResultsShared", cached.sourceResults);
+  shareSuppressionSurfaceInputs(context, "surfaceOwnerLinks", "surfaceOwnerLinksShared", cached.surfaceOwnerLinks);
 
   cached.lastUsed = ++_upperSurfaceObjectsPersistentCacheTick;
   return cached.objects;
@@ -349,15 +457,40 @@ function getCachedPersistentUpperSurfaceObjects(key) {
  *
  * @param {string|null} key
  * @param {PIXI.DisplayObject[]} objects
+ * @param {object|null} [context]
  * @returns {PIXI.DisplayObject[]}
  * @private
  */
-function rememberPersistentUpperSurfaceObjects(key, objects) {
+function rememberPersistentUpperSurfaceObjects(key, objects, context = null) {
   const value = Array.isArray(objects) ? objects : [];
   if (!key) return value;
 
+  /** Share plain ownership Maps until a later refresh write requires a private copy. */
+  let ownerLinks = context?.surfaceOwnerLinks;
+  let shareOwnerLinks = false;
+  try {
+    shareOwnerLinks =
+      ownerLinks instanceof Map &&
+      Object.getPrototypeOf(ownerLinks) === Map.prototype &&
+      !Reflect.ownKeys(ownerLinks).length &&
+      ownerLinks[Symbol.iterator] === Map.prototype.entries;
+    if (shareOwnerLinks) Map.prototype.has.call(ownerLinks, ownerLinks);
+  } catch {
+    shareOwnerLinks = false;
+  }
+  if (shareOwnerLinks) {
+    context.surfaceOwnerLinksShared = true;
+  } else ownerLinks = new Map(ownerLinks ?? []);
+
   _upperSurfaceObjectsPersistentCache.set(key, {
     objects: value,
+    scene: canvas?.scene,
+    primary: canvas?.primary,
+    levelPlan: fxmGetLevelTexturePlan(canvas?.scene ?? null),
+    levelTextures: getSuppressionContextLevelTextures(context),
+    tileMeshes: getSuppressionContextTileMeshes(context),
+    sourceResults: collectSuppressionSourceValidationRoots(context),
+    surfaceOwnerLinks: ownerLinks,
     lastUsed: ++_upperSurfaceObjectsPersistentCacheTick,
   });
 
@@ -372,14 +505,40 @@ function rememberPersistentUpperSurfaceObjects(key, objects) {
 }
 
 /**
- * Clear upper-Level preservation object cache.
+ * Retain independent source roots while preserving validation of reachable descendants.
  *
+ * @param {object|null} [context]
+ * @returns {Map<object|Function, object>}
+ * @private
+ */
+function collectSuppressionSourceValidationRoots(context = null) {
+  const roots = new Map();
+  const covered = new Set();
+  for (const [source, result] of context?.surfaceSourceResults ?? []) {
+    if (covered.has(source)) continue;
+    roots.set(source, result);
+    covered.add(source);
+    for (const descendant of result.seen) covered.add(descendant);
+  }
+  return roots;
+}
+
+/**
+ * Clear cached preservation objects and owners. Camera-motion checks can retain the previous view and its ticker timestamp.
+ *
+ * @param {boolean} [retainView]
  * @returns {void}
  * @private
  */
-function clearPersistentUpperSurfaceObjectsCache() {
+function clearPersistentUpperSurfaceObjectsCache(retainView = false) {
   _upperSurfaceObjectsPersistentCache.clear();
   _upperSurfaceObjectsPersistentCacheTick = 0;
+  if (!retainView) {
+    _upperSurfaceObjectsPersistentViewKey = null;
+    _upperSurfaceObjectsPersistentViewChangedAt = null;
+  }
+  _upperSurfaceOwnerLinkSnapshots = new WeakMap();
+  _tileOwnershipSequenceKeys = new WeakMap();
 }
 
 /**
@@ -409,20 +568,26 @@ function getProtectedLevelImagePaths(protectedLevelIds, context = null) {
  * Create per-refresh state for region suppression calculations.
  *
  * @param {{ presyncedLiveLevelState?: boolean }} [options]
- * @returns {{ liveSurfaceState: object|null, sceneLevelsByScene: WeakMap<object, Array<any>>, assignedLevelIdsByDocument: WeakMap<object, object>, levelTextures: PIXI.DisplayObject[]|null, tileMeshes: PIXI.DisplayObject[]|null, protectedLevelImagePathsByKey: Map<string, Set<string>>, visibleOverlayLevelIdsByKey: Map<string, Set<string>>, visibleOverlayLevelsByKey: Map<string, Array<any>>, upperSurfaceObjectsByKey: Map<string, PIXI.DisplayObject[]>, upperSurfacePreservationByKey: Map<string, { preserveObjects: PIXI.DisplayObject[], preserveSurfaceGroups: Array<{ levelId: string, objects: PIXI.DisplayObject[], regions: object[] }> }>, definedSurfaceFootprintRegionsByLevelKey: Map<string, object[]>, suppressedUpperSurfaceObjectsByKey: Map<string, PIXI.DisplayObject[]>, visibleSurfaceObjectsByLevelKey: Map<string, PIXI.DisplayObject[]>, visibleLowerSurfaceObjectsByKey: Map<string, PIXI.DisplayObject[]>, suppressionBehaviorSummaryByDocument: WeakMap<object, object>, surfaceLookupsByMesh: WeakMap<object, object>, sourcePathContext: {nodes: WeakMap<object,object>, normalized: Map<string,string>}, levelTexturePlansByScene: WeakMap<object, object>, descriptorOptionsByRegion: WeakMap<object, object>, syncedLiveLevelSurfaceState: boolean }}
+ * @returns {{ liveSurfaceState: object|null, recordPersistentSurfaceInputs: boolean, sceneLevelsByScene: WeakMap<object, Array<any>>, assignedLevelIdsByDocument: WeakMap<object, object>, levelTextures: PIXI.DisplayObject[]|null, tileMeshes: PIXI.DisplayObject[]|null, tileMeshesByTileId: {meshes:PIXI.DisplayObject[],byTileId:Map<*,PIXI.DisplayObject[]>|null}|null, protectedLevelImagePathsByKey: Map<string, Set<string>>, visibleOverlayLevelIdsByKey: Map<string, Set<string>>, visibleOverlayLevelsByKey: Map<string, Array<any>>, upperSurfaceObjectsByKey: Map<string, PIXI.DisplayObject[]>, upperSurfacePreservationByKey: Map<string, { preserveObjects: PIXI.DisplayObject[], preserveSurfaceGroups: Array<{ levelId: string, objects: PIXI.DisplayObject[], regions: object[] }> }>, definedSurfaceFootprintRegionsByLevelKey: Map<string, object[]>, suppressedUpperSurfaceObjectsByKey: Map<string, PIXI.DisplayObject[]>, visibleSurfaceObjectsByLevelKey: Map<string, PIXI.DisplayObject[]>, visibleLowerSurfaceObjectsByKey: Map<string, PIXI.DisplayObject[]>, suppressionBehaviorSummaryByDocument: WeakMap<object, object>, surfaceLookupsByMesh: WeakMap<object, object>, surfaceSourceResults: Map<object, object>, surfaceSourceResultsShared: boolean, surfaceOwnerLinks: Map<object|Function, Array<*>>, surfaceOwnerLinksShared: boolean, sourcePathContext: {nodes: WeakMap<object,object>, normalized: Map<string,string>}, levelTexturePlansByScene: WeakMap<object, object>, descriptorOptionsByRegion: WeakMap<object, object>, syncedLiveLevelSurfaceState: boolean }}
  * @private
  */
 function createSuppressionRefreshContext({ presyncedLiveLevelState = false } = {}) {
   return {
     liveSurfaceState: null,
+    recordPersistentSurfaceInputs: true,
     sceneLevelsByScene: new WeakMap(),
     assignedLevelIdsByDocument: new WeakMap(),
     surfaceLookupsByMesh: new WeakMap(),
+    surfaceSourceResults: new Map(),
+    surfaceSourceResultsShared: false,
+    surfaceOwnerLinks: new Map(),
+    surfaceOwnerLinksShared: false,
     sourcePathContext: fxmCreateSourcePathContext(),
     levelTexturePlansByScene: new WeakMap(),
     descriptorOptionsByRegion: new WeakMap(),
     levelTextures: null,
     tileMeshes: null,
+    tileMeshesByTileId: null,
     protectedLevelImagePathsByKey: new Map(),
     visibleOverlayLevelIdsByKey: new Map(),
     visibleOverlayLevelsByKey: new Map(),
@@ -488,6 +653,102 @@ function getSuppressionContextTileMeshes(context) {
 }
 
 /**
+ * Validate camera-independent Tile ownership once per synchronous suppression refresh.
+ * @param {object|null} context
+ * @returns {object[]|null}
+ * @private
+ */
+function getSuppressionSurfaceContentPlan(context) {
+  if (!context || context.syncedLiveLevelSurfaceState !== true) return null;
+  if (Object.hasOwn(context, "surfaceContentPlan")) return context.surfaceContentPlan;
+  const scene = canvas?.scene;
+  const inferenceCache = {};
+  let classificationContext = null;
+  context.surfaceContentPlan = _suppressionSurfaceContent.prepare(
+    {
+      board: canvas,
+      scene,
+      primary: canvas?.primary,
+      level: canvas?.level,
+      levels: getSceneLevels(scene, context),
+      meshes: getSuppressionContextTileMeshes(context),
+      texturePlan: fxmGetLevelTexturePlan(scene),
+      Mesh: globalThis.foundry?.canvas?.primary?.PrimarySpriteMesh,
+      Tile: globalThis.foundry?.canvas?.placeables?.Tile,
+      Document: NATIVE_TILE_DOCUMENT_CLASS,
+      Canvas: NATIVE_CANVAS_CLASS,
+    },
+    (surface) => {
+      if (!classificationContext) {
+        classificationContext = createSuppressionRefreshContext({ presyncedLiveLevelState: true });
+        classificationContext.recordPersistentSurfaceInputs = false;
+      }
+      return getStrictSurfaceLevelMatchIds(surface, classificationContext, inferenceCache, true);
+    },
+  );
+  return context.surfaceContentPlan;
+}
+
+/**
+ * Select structural overlay candidates before evaluating current visibility, bounds and reveals.
+ * @param {Set<string>} levelIds
+ * @param {object|null} context
+ * @returns {PIXI.DisplayObject[]}
+ * @private
+ */
+function getSuppressionOverlayTileMeshes(levelIds, context) {
+  const plan = getSuppressionSurfaceContentPlan(context);
+  if (!plan) return getSuppressionContextTileMeshes(context);
+  const meshes = [];
+  for (const record of plan) {
+    if (record.levelId && !levelIds.has(record.levelId)) continue;
+    meshes.push(record.mesh);
+    if (!record.levelId) continue;
+    const lookup = getSuppressionSurfaceLookupRecord(record.surface, context);
+    if (lookup) {
+      lookup.levelIds = record.levelId;
+      lookup.contentPlan = true;
+    }
+  }
+  return meshes;
+}
+
+/**
+ * Index identified tile surfaces within a suppression refresh, preserving complete traversal when an ownership id is unavailable.
+ *
+ * @param {Tile} tile
+ * @param {object|null} context
+ * @returns {PIXI.DisplayObject[]}
+ * @private
+ */
+function getSuppressionContextTileMeshesForTile(tile, context) {
+  const meshes = getSuppressionContextTileMeshes(context);
+  if (!meshes.length) return [tile?.mesh ?? null];
+  const tileId = tile?.document?.id ?? tile?.id ?? null;
+  if (!context || !tileId) return meshes;
+
+  let index = context.tileMeshesByTileId;
+  if (index?.meshes !== meshes) {
+    const byTileId = new Map();
+    index = { meshes, byTileId };
+    for (const mesh of meshes) {
+      if (!fxmPrimaryCanvasObjectIsLive(mesh)) continue;
+      const linked = fxmLinkedPlaceableFromDisplayObject(mesh);
+      const id = linked?.document?.id ?? linked?.id ?? null;
+      if (!id) {
+        index.byTileId = null;
+        break;
+      }
+      let surfaces = byTileId.get(id);
+      if (!surfaces) byTileId.set(id, (surfaces = []));
+      surfaces.push(mesh);
+    }
+    context.tileMeshesByTileId = index;
+  }
+  return index.byTileId ? index.byTileId.get(tileId) ?? [] : meshes;
+}
+
+/**
  * Return cached suppression behavior metadata for a Region document.
  *
  * @param {foundry.abstract.Document|null|undefined} document
@@ -530,11 +791,12 @@ function getSuppressionBehaviorSummary(document, context = null) {
  * @param {Set<string>} output
  * @param {Set<object>} [seen]
  * @param {object|null} [context]
+ * @param {number} [maxMatches=Infinity]
  * @returns {void}
  * @private
  */
-function addSceneLevelIdsFromValue(value, output, seen = new Set(), context = null) {
-  if (!value || !output) return;
+function addSceneLevelIdsFromValue(value, output, seen = new Set(), context = null, maxMatches = Infinity) {
+  if (!value || !output || output.size >= maxMatches) return;
 
   if (typeof value === "string") {
     if (getSceneLevelById(value, canvas?.scene ?? null, context)) output.add(value);
@@ -545,20 +807,28 @@ function addSceneLevelIdsFromValue(value, output, seen = new Set(), context = nu
   if (typeof value === "object" || typeof value === "function") seen.add(value);
 
   if (Array.isArray(value)) {
-    for (const entry of value) addSceneLevelIdsFromValue(entry, output, seen, context);
+    for (const entry of value) {
+      addSceneLevelIdsFromValue(entry, output, seen, context, maxMatches);
+      if (output.size >= maxMatches) break;
+    }
     return;
   }
 
   if (value instanceof Set || (typeof value?.[Symbol.iterator] === "function" && typeof value !== "string")) {
     try {
-      for (const entry of value) addSceneLevelIdsFromValue(entry, output, seen, context);
+      for (const entry of value) {
+        addSceneLevelIdsFromValue(entry, output, seen, context, maxMatches);
+        if (output.size >= maxMatches) break;
+      }
     } catch (err) {
       logger.debug("FXMaster:", err);
     }
   }
 
+  if (output.size >= maxMatches) return;
   const candidateId = fxmDocumentId(value) || fxmDocumentId(value?.document) || null;
   if (candidateId && getSceneLevelById(candidateId, canvas?.scene ?? null, context)) output.add(candidateId);
+  if (output.size >= maxMatches) return;
 
   const nested = [
     value?.level ?? null,
@@ -570,7 +840,8 @@ function addSceneLevelIdsFromValue(value, output, seen = new Set(), context = nu
   ];
   for (const entry of nested) {
     if (!entry || entry === value) continue;
-    addSceneLevelIdsFromValue(entry, output, seen, context);
+    addSceneLevelIdsFromValue(entry, output, seen, context, maxMatches);
+    if (output.size >= maxMatches) break;
   }
 }
 
@@ -579,10 +850,15 @@ function addSceneLevelIdsFromValue(value, output, seen = new Set(), context = nu
  *
  * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null }} [options]
  * @param {object|null} [context]
+ * @param {number} [maxMatches=Infinity]
  * @returns {Set<string>}
  * @private
  */
-function resolveSurfaceLevelIds({ mesh = null, object = null, document = null, level = null } = {}, context = null) {
+function resolveSurfaceLevelIds(
+  { mesh = null, object = null, document = null, level = null } = {},
+  context = null,
+  maxMatches = Infinity,
+) {
   const ids = new Set();
 
   const candidates = [
@@ -595,49 +871,65 @@ function resolveSurfaceLevelIds({ mesh = null, object = null, document = null, l
     object?.levels ?? null,
     object?.document?.level ?? null,
     object?.document?.levels ?? null,
+  ];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    addSceneLevelIdsFromValue(candidate, ids, seen, context, maxMatches);
+    if (ids.size >= maxMatches) return ids;
+  }
+
+  const remainingCandidates = [
     document,
     document?.level ?? null,
     document?.levels ?? null,
     fxmReadDocumentSnapshotValue(document, "level") ?? null,
     fxmReadDocumentSnapshotValue(document, "levels") ?? null,
   ];
-  const seen = new Set();
-  for (const candidate of candidates) addSceneLevelIdsFromValue(candidate, ids, seen, context);
+  for (const candidate of remainingCandidates) {
+    addSceneLevelIdsFromValue(candidate, ids, seen, context, maxMatches);
+    if (ids.size >= maxMatches) return ids;
+  }
 
   const directLevels = getDocumentLevelsSet(document ?? object ?? null);
   if (directLevels?.size) {
-    for (const levelId of directLevels)
+    for (const levelId of directLevels) {
       if (getSceneLevelById(levelId, canvas?.scene ?? null, context)) ids.add(levelId);
+      if (ids.size >= maxMatches) break;
+    }
   }
 
   return ids;
 }
 
 /**
- * Return whether two Level id sets intersect.
+ * Return whether a single Level id or Level id set intersects a candidate set.
  *
- * @param {Set<string>} surfaceLevelIds
+ * @param {string|Set<string>} surfaceLevelIds
  * @param {Set<string>} candidateLevelIds
  * @returns {boolean}
  * @private
  */
 function surfaceLevelIdsIntersect(surfaceLevelIds, candidateLevelIds) {
+  if (typeof surfaceLevelIds === "string")
+    return candidateLevelIds?.size > 0 && !!candidateLevelIds.has(surfaceLevelIds);
   if (!(surfaceLevelIds?.size > 0) || !(candidateLevelIds?.size > 0)) return false;
   for (const levelId of surfaceLevelIds) if (candidateLevelIds.has(levelId)) return true;
   return false;
 }
 
 /**
- * Resolve Level ids through Foundry's public document ownership API.
+ * Resolve Level ids through the public ownership API, inspecting each linked document once.
  *
  * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null }} [surface]
  * @param {object|null} [context]
+ * @param {number} [maxMatches=Infinity]
  * @returns {Set<string>}
  * @private
  */
 function resolveSurfaceIncludedLevelIds(
   { mesh = null, object = null, document = null, level = null } = {},
   context = null,
+  maxMatches = Infinity,
 ) {
   const ids = new Set();
   const scene = canvas?.scene ?? document?.parent ?? object?.document?.parent ?? level?.parent ?? null;
@@ -655,13 +947,15 @@ function resolveSurfaceIncludedLevelIds(
 
   const levels = getSceneLevels(scene, context);
   for (const candidate of candidates) {
-    if (!candidate || seenCandidates.has(candidate)) continue;
-    seenCandidates.add(candidate);
+    const candidateDocument = candidate?.document ?? candidate;
+    if (!candidateDocument || seenCandidates.has(candidateDocument)) continue;
+    seenCandidates.add(candidateDocument);
     for (const sceneLevel of levels) {
       const levelId = sceneLevel?.id ?? null;
       if (!levelId) continue;
       const included = documentIncludedInLevel(candidate, sceneLevel);
       if (included === true) ids.add(levelId);
+      if (ids.size >= maxMatches) return ids;
     }
   }
 
@@ -703,9 +997,19 @@ function getSuppressionSurfacePaths(surface, context = null) {
   if (record?.paths) return record.paths;
   const { mesh = null, object = null, document = null, level = null } = surface;
   const paths = new Set();
-  const seen = new Set();
   for (const source of [mesh, object, document, level]) {
-    collectComparableSourcePaths(source, paths, seen, context?.sourcePathContext);
+    const result = fxmGetComparableSourcePathResult(source, context?.sourcePathContext);
+    if (
+      context?.recordPersistentSurfaceInputs !== false &&
+      source &&
+      (typeof source === "object" || typeof source === "function")
+    ) {
+      getWritableSuppressionSurfaceInputs(context, "surfaceSourceResults", "surfaceSourceResultsShared")?.set(
+        source,
+        result,
+      );
+    }
+    for (const path of result.paths) paths.add(path);
   }
   if (record) record.paths = paths;
   return paths;
@@ -713,26 +1017,66 @@ function getSuppressionSurfacePaths(surface, context = null) {
 
 /**
  * Resolve Level ids by matching surface paths against configured Level artwork.
+ *
  * @param {object} [surface]
  * @param {object|null} [context]
- * @returns {Set<string>}
+ * @param {boolean} [emptyAsNull=false] Return null for empty lookups.
+ * @returns {Set<string>|null}
  * @private
  */
-function resolveSurfaceConfiguredLevelIds(surface = {}, context = null) {
-  const surfacePaths = getSuppressionSurfacePaths(surface, context);
-  if (!surfacePaths.size) return new Set();
+function resolveSurfaceConfiguredLevelIds(surface = {}, context = null, emptyAsNull = false) {
   const { object = null, document = null, level = null } = surface;
   const scene = canvas?.scene ?? document?.parent ?? object?.document?.parent ?? level?.parent ?? null;
   const cache = context?.levelTexturePlansByScene;
-  let plan = null;
-  if (cache && scene) {
-    plan = cache.get(scene);
-    if (!plan) {
-      plan = fxmGetLevelTexturePlan(scene);
-      cache.set(scene, plan);
-    }
+  let plan = scene ? cache?.get(scene) : null;
+  if (!plan) {
+    plan = fxmGetLevelTexturePlan(scene);
+    if (scene) cache?.set(scene, plan);
   }
-  return fxmResolveLevelIdsFromConfiguredSources(surfacePaths, { scene, plan });
+  if (!plan.byNormalizedSrc.size) {
+    rememberSuppressionSurfaceOwnerLinks(surface, context);
+    return emptyAsNull ? null : new Set();
+  }
+  const surfacePaths = getSuppressionSurfacePaths(surface, context);
+  if (!surfacePaths.size) return emptyAsNull ? null : new Set();
+  const ids = fxmResolveLevelIdsFromConfiguredSources(surfacePaths, { scene, plan });
+  return emptyAsNull && !ids.size ? null : ids;
+}
+
+/**
+ * Retain freshly validated ownership-link snapshots when an empty artwork index makes source traversal unnecessary.
+ *
+ * @param {object} surface
+ * @param {object|null} context
+ * @returns {void}
+ * @private
+ */
+function rememberSuppressionSurfaceOwnerLinks({ mesh, object, document, level }, context) {
+  if (context?.recordPersistentSurfaceInputs === false) return;
+  let links = context?.surfaceOwnerLinks;
+  if (!links) return;
+  for (const source of [mesh, object, document, level]) {
+    if (!source || (typeof source !== "object" && typeof source !== "function") || links.has(source)) continue;
+    links = getWritableSuppressionSurfaceInputs(context, "surfaceOwnerLinks", "surfaceOwnerLinksShared");
+    const linkedObject = source.object;
+    const linkedPlaceable = source.placeable;
+    const linkedLevel = source.level;
+    const linkedLevels = source.levels;
+    const linkedDocument = source.document;
+    let snapshot = _upperSurfaceOwnerLinkSnapshots.get(source);
+    if (
+      !snapshot ||
+      !Object.is(snapshot[0], linkedObject) ||
+      !Object.is(snapshot[1], linkedPlaceable) ||
+      !Object.is(snapshot[2], linkedLevel) ||
+      !Object.is(snapshot[3], linkedLevels) ||
+      !Object.is(snapshot[4], linkedDocument)
+    ) {
+      snapshot = [linkedObject, linkedPlaceable, linkedLevel, linkedLevels, linkedDocument];
+      _upperSurfaceOwnerLinkSnapshots.set(source, snapshot);
+    }
+    links.set(source, snapshot);
+  }
 }
 
 /**
@@ -771,44 +1115,219 @@ function resolveSurfaceOwnerLevelIds(
  */
 function surfaceStrictlyTargetsLevelIds(surface = {}, levelIds, context = null) {
   if (!(levelIds?.size > 0)) return false;
-  return surfaceLevelIdsIntersect(getStrictSurfaceLevelMatchIds(surface, context), levelIds);
+  return surfaceLevelIdsIntersect(getStrictSurfaceLevelMatchIds(surface, context, null, true), levelIds);
 }
 
 /**
  * Return the strict, single-Level identity for a live surface using the same precedence as {@link surfaceStrictlyTargetsLevelIds}.
  *
- * This is used by the visible-overlay fast path so it can scan live surfaces once and mark the exact upper Levels that actually contribute pixels.
+ * Scan live surfaces once to identify upper Levels that contribute visible pixels.
  *
  * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} [surface]
  * @param {object|null} [context]
- * @returns {Set<string>}
+ * @param {object|null} [inferenceCache]
+ * @param {boolean} [allowSingleId=false] Return an immutable single id for membership-only callers.
+ * @returns {string|Set<string>}
  * @private
  */
-function getStrictSurfaceLevelMatchIds(surface = {}, context = null) {
+function getStrictSurfaceLevelMatchIds(surface = {}, context = null, inferenceCache = null, allowSingleId = false) {
   const record = getSuppressionSurfaceLookupRecord(surface, context);
-  if (record?.levelIds) return record.levelIds;
-  const remember = (ids) => {
-    if (record) record.levelIds = ids;
-    return ids;
-  };
+  if (record?.contentPlan) {
+    rememberSuppressionSurfaceOwnerLinks(surface, context);
+    record.contentPlan = false;
+  }
+  if (record?.levelIds) {
+    if (typeof record.levelIds === "string") {
+      return allowSingleId ? record.levelIds : (record.levelIds = new Set([record.levelIds]));
+    }
+    return record.levelIds;
+  }
+  let ownershipEntry = null;
   const { mesh = null, object = null, document = null, level = null, elevation = Number.NaN } = surface;
-  const configuredIds = resolveSurfaceConfiguredLevelIds(surface, context);
-  if (configuredIds.size === 1) return remember(configuredIds);
+  const configuredIds = resolveSurfaceConfiguredLevelIds(surface, context, true);
+  if (configuredIds?.size === 1)
+    return rememberStrictSurfaceLevelMatchIds(configuredIds, record, ownershipEntry, allowSingleId);
 
-  const ownerIds = resolveSurfaceOwnerLevelIds({ mesh, object, document, level }, context);
-  if (ownerIds.size === 1) return remember(ownerIds);
+  ownershipEntry = getEquivalentTileOwnershipEntry(surface, context, inferenceCache);
+  if (ownershipEntry?.ids) {
+    const ids =
+      allowSingleId && typeof ownershipEntry.singleId === "string"
+        ? ownershipEntry.singleId
+        : new Set(ownershipEntry.ids);
+    return rememberStrictSurfaceLevelMatchIds(ids, record, ownershipEntry, allowSingleId);
+  }
+  if (!ownershipEntry) {
+    const ownerIds = resolveSurfaceOwnerLevelIds({ mesh, object, document, level }, context);
+    if (ownerIds.size === 1) return rememberStrictSurfaceLevelMatchIds(ownerIds, record, ownershipEntry, allowSingleId);
+  }
 
-  const includedIds = resolveSurfaceIncludedLevelIds({ mesh, object, document, level }, context);
-  if (includedIds.size === 1) return remember(includedIds);
+  /** Two distinct matches exclude a single-Level identity without collecting additional assignments. */
+  const includedIds = resolveSurfaceIncludedLevelIds({ mesh, object, document, level }, context, 2);
+  if (includedIds.size === 1)
+    return rememberStrictSurfaceLevelMatchIds(includedIds, record, ownershipEntry, allowSingleId);
 
-  const explicitIds = resolveSurfaceLevelIds({ mesh, object, document, level }, context);
-  if (explicitIds.size === 1) return remember(explicitIds);
+  const explicitIds = resolveSurfaceLevelIds({ mesh, object, document, level }, context, 2);
+  if (explicitIds.size === 1)
+    return rememberStrictSurfaceLevelMatchIds(explicitIds, record, ownershipEntry, allowSingleId);
 
-  const inferredLevel = inferVisibleLevelForDocument(document ?? object ?? level ?? null, elevation);
-  if (inferredLevel?.id) return remember(new Set([inferredLevel.id]));
+  const inferredLevel = inferVisibleLevelForDocument(document ?? object ?? level ?? null, elevation, inferenceCache);
+  if (inferredLevel?.id) {
+    const ids = allowSingleId && typeof inferredLevel.id === "string" ? inferredLevel.id : new Set([inferredLevel.id]);
+    return rememberStrictSurfaceLevelMatchIds(ids, record, ownershipEntry, allowSingleId);
+  }
 
   const directLevelId = level?.id ?? document?.level?.id ?? object?.level?.id ?? object?.document?.level?.id ?? null;
-  return remember(directLevelId ? new Set([directLevelId]) : new Set());
+  const ids =
+    directLevelId && allowSingleId && typeof directLevelId === "string"
+      ? directLevelId
+      : new Set(directLevelId ? [directLevelId] : []);
+  return rememberStrictSurfaceLevelMatchIds(ids, record, ownershipEntry, allowSingleId);
+}
+
+/**
+ * Retain strict Level matches with independent ownership-group storage.
+ *
+ * @param {string|Set<string>} ids
+ * @param {object|null} record
+ * @param {{ids: Set<string>|null, singleId?: string}|null} ownershipEntry
+ * @param {boolean} [allowSingleId=false]
+ * @returns {string|Set<string>}
+ * @private
+ */
+function rememberStrictSurfaceLevelMatchIds(ids, record, ownershipEntry, allowSingleId = false) {
+  if (allowSingleId && typeof ids !== "string" && ids.size === 1) {
+    const singleId = ids.values().next().value;
+    if (typeof singleId === "string") ids = singleId;
+  }
+  if (record) record.levelIds = ids;
+  if (ownershipEntry && !ownershipEntry.ids && (typeof ids === "string" || ids.size)) {
+    ownershipEntry.ids = new Set(typeof ids === "string" ? [ids] : ids);
+    ownershipEntry.singleId = ownershipEntry.ids.values().next().value;
+  }
+  return ids;
+}
+
+/**
+ * Reuse equivalent native Tile ownership inputs within one synchronous surface scan.
+ *
+ * @param {object} surface
+ * @param {object|null} context
+ * @param {object|null} scanCache
+ * @returns {{ids: Set<string>|null, singleId?: string}|null}
+ * @private
+ */
+function getEquivalentTileOwnershipEntry(surface, context, scanCache) {
+  if (
+    !context ||
+    !scanCache ||
+    typeof NATIVE_TILE_DOCUMENT_CLASS !== "function" ||
+    typeof NATIVE_TILE_INCLUDED_IN_LEVEL !== "function" ||
+    typeof NATIVE_CANVAS_LEVEL_INFERENCE !== "function"
+  )
+    return null;
+  try {
+    const { mesh = null, object = null, document = null, level = null, elevation = Number.NaN } = surface;
+    const scene = canvas?.scene;
+    if (
+      !scene ||
+      !canvas?.level ||
+      !mesh ||
+      !object ||
+      !Number.isFinite(elevation) ||
+      !(document instanceof NATIVE_TILE_DOCUMENT_CLASS)
+    )
+      return null;
+    if (
+      document.parent !== scene ||
+      document.document != null ||
+      object.document !== document ||
+      mesh.object !== object ||
+      (mesh.document != null && mesh.document !== document) ||
+      level != null ||
+      mesh.level != null ||
+      object.level != null ||
+      document.level != null ||
+      Object.prototype.hasOwnProperty.call(document, "includedInLevel") ||
+      Object.prototype.hasOwnProperty.call(NATIVE_TILE_DOCUMENT_CLASS.prototype, "includedInLevel") ||
+      document.includedInLevel !== NATIVE_TILE_INCLUDED_IN_LEVEL ||
+      NATIVE_TILE_DOCUMENT_CLASS.prototype.includedInLevel !== NATIVE_TILE_INCLUDED_IN_LEVEL ||
+      Object.prototype.hasOwnProperty.call(canvas, "inferLevelFromElevation") ||
+      canvas.inferLevelFromElevation !== NATIVE_CANVAS_LEVEL_INFERENCE ||
+      NATIVE_CANVAS_CLASS.prototype.inferLevelFromElevation !== NATIVE_CANVAS_LEVEL_INFERENCE
+    )
+      return null;
+
+    const raw = document.levels;
+    if (
+      !(raw instanceof Set) ||
+      Object.prototype.hasOwnProperty.call(raw, "size") ||
+      !raw.size ||
+      Object.getPrototypeOf(raw) !== Set.prototype ||
+      raw.has !== Set.prototype.has ||
+      raw[Symbol.iterator] !== Set.prototype[Symbol.iterator] ||
+      (mesh.levels != null && mesh.levels !== raw) ||
+      (object.levels != null && object.levels !== raw)
+    )
+      return null;
+    if (document.schema?.has?.("levels") !== true) return null;
+
+    let cache = scanCache.tileOwnership;
+    if (!cache || cache.scene !== scene || cache.level !== canvas.level) {
+      const levels = getSceneLevels(scene, context);
+      cache = {
+        scene,
+        level: canvas.level,
+        valid: levels.every((candidate) => candidate?.parent === scene),
+        ids: new Set(levels.map((candidate) => candidate?.id).filter(Boolean)),
+        entries: new Map(),
+      };
+      scanCache.tileOwnership = cache;
+    }
+    if (!cache.valid) return null;
+    const input = getTileOwnershipSequenceKey(raw);
+    if (!input) return null;
+    let entries = cache.entries.get(input.key);
+    if (!entries) {
+      for (const levelId of input.values) if (!cache.ids.has(levelId)) return null;
+      cache.entries.set(input.key, (entries = new Map()));
+    }
+    const key = Object.is(elevation, -0) ? "-0" : elevation;
+    let entry = entries.get(key);
+    if (!entry) entries.set(key, (entry = { ids: null }));
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reuse an ordered assignment key after validating every current Set member.
+ *
+ * Stored inputs contain only strings; ownership results remain local to the current scan.
+ *
+ * @param {Set<string>} raw
+ * @returns {{values:string[],key:string}|null}
+ * @private
+ */
+function getTileOwnershipSequenceKey(raw) {
+  const previous = _tileOwnershipSequenceKeys.get(raw);
+  let values = null;
+  let index = 0;
+  for (const levelId of raw) {
+    if (typeof levelId !== "string" || !levelId) return null;
+    if (!values && (!previous || previous.values[index] !== levelId)) {
+      values = previous ? previous.values.slice(0, index) : [];
+    }
+    if (values) values.push(levelId);
+    index++;
+  }
+  if (!values && previous && index === previous.values.length) return previous;
+  values ??= previous ? previous.values.slice(0, index) : [];
+  let key = "";
+  for (const value of values) key += `${value.length}:${value}`;
+  const input = { values, key };
+  _tileOwnershipSequenceKeys.set(raw, input);
+  return input;
 }
 
 /**
@@ -818,14 +1337,21 @@ function getStrictSurfaceLevelMatchIds(surface = {}, context = null) {
  * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} surface
  * @param {Set<string>} candidateLevelIds
  * @param {object|null} [context]
- * @returns {void}
+ * @param {object|null} [inferenceCache]
+ * @returns {string|Set<string>|null}
  * @private
  */
-function addStrictSurfaceLevelMatches(output, surface, candidateLevelIds, context = null) {
-  if (!(output instanceof Set) || !(candidateLevelIds?.size > 0)) return;
-  for (const levelId of getStrictSurfaceLevelMatchIds(surface, context)) {
-    if (candidateLevelIds.has(levelId)) output.add(levelId);
+function addStrictSurfaceLevelMatches(output, surface, candidateLevelIds, context = null, inferenceCache = null) {
+  if (!(output instanceof Set) || !(candidateLevelIds?.size > 0)) return null;
+  const levelIds = getStrictSurfaceLevelMatchIds(surface, context, inferenceCache, true);
+  if (typeof levelIds === "string") {
+    if (candidateLevelIds.has(levelIds)) output.add(levelIds);
+  } else {
+    for (const levelId of levelIds) {
+      if (candidateLevelIds.has(levelId)) output.add(levelId);
+    }
   }
+  return levelIds;
 }
 
 /**
@@ -848,14 +1374,17 @@ function surfaceUsesProtectedLevelImagePaths(surface = {}, protectedImagePaths, 
 /**
  * Return ids for currently visible overlay Levels above a target Level.
  *
- * This is a coarse fast path for the common case where no upper overlays are visible. It avoids calling the heavier per-Level surface collector once for every upper Level by scanning live Level/tile surfaces at most once per target/protected-Level combination.
+ * Scan live surfaces once per target and protected-Level combination, optionally retaining candidates for the current preservation call.
  *
  * @param {any} targetLevel
- * @param {{ protectedLevelIds?: Set<string>|null, context?: object|null }} [options]
+ * @param {{ protectedLevelIds?: Set<string>|null, context?: object|null, surfaceCollection?: { entries: object[], complete: boolean, inferenceCache?: object }|null }} [options]
  * @returns {Set<string>}
  * @private
  */
-function getVisibleOverlayLevelIdsAboveTarget(targetLevel, { protectedLevelIds = null, context = null } = {}) {
+function getVisibleOverlayLevelIdsAboveTarget(
+  targetLevel,
+  { protectedLevelIds = null, context = null, surfaceCollection = null } = {},
+) {
   if (!targetLevel) return new Set();
 
   const cacheKey = `${targetLevel?.id ?? ""}:${getLevelIdsCacheKey(protectedLevelIds)}:visible-overlays`;
@@ -896,9 +1425,13 @@ function getVisibleOverlayLevelIdsAboveTarget(targetLevel, { protectedLevelIds =
   }
 
   const allCandidatesVisible = () => visibleLevelIds.size >= candidateLevels.length;
+  const collectSurfaces = Array.isArray(surfaceCollection?.entries);
+  const inferenceCache = {};
+  if (collectSurfaces) surfaceCollection.inferenceCache = inferenceCache;
+  const viewport = getCssViewportMetrics();
 
   for (const mesh of getSuppressionContextLevelTextures(context)) {
-    if (allCandidatesVisible()) break;
+    if (!collectSurfaces && allCandidatesVisible()) break;
 
     const object = mesh?.object ?? null;
     const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, object);
@@ -908,7 +1441,9 @@ function getVisibleOverlayLevelIdsAboveTarget(targetLevel, { protectedLevelIds =
       ? liveRenderObject
       : null;
     if (!captureObject) continue;
-    if (!displayObjectIntersectsViewportForSuppression(captureObject)) continue;
+    const inViewport =
+      !allCandidatesVisible() && displayObjectIntersectsViewportForSuppression(captureObject, viewport);
+    if (!collectSurfaces && !inViewport) continue;
 
     const document = mesh?.level?.document ?? mesh?.level ?? object?.document ?? object ?? null;
     const level = mesh?.level ?? object?.level ?? document?.level ?? null;
@@ -920,16 +1455,18 @@ function getVisibleOverlayLevelIdsAboveTarget(targetLevel, { protectedLevelIds =
         object?.document?.elevation ??
         Number.NaN,
     );
-    addStrictSurfaceLevelMatches(
-      visibleLevelIds,
-      { mesh, object, document, level, elevation },
-      candidateLevelIds,
-      context,
-    );
+    const surface = { mesh, object, document, level, elevation };
+    const levelIds = inViewport
+      ? addStrictSurfaceLevelMatches(visibleLevelIds, surface, candidateLevelIds, context, inferenceCache)
+      : null;
+    if (collectSurfaces) {
+      surfaceCollection.entries.push({ surface, liveRenderObject, levelIds, levelTexture: true });
+    }
   }
 
-  for (const mesh of getSuppressionContextTileMeshes(context)) {
-    if (allCandidatesVisible()) break;
+  const overlayCandidateIds = new Set(candidateLevels.map((candidate) => candidate.id));
+  for (const mesh of getSuppressionOverlayTileMeshes(overlayCandidateIds, context)) {
+    if (!collectSurfaces && allCandidatesVisible()) break;
 
     const tileObject = fxmLinkedPlaceableFromDisplayObject(mesh);
     const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, tileObject);
@@ -939,20 +1476,24 @@ function getVisibleOverlayLevelIdsAboveTarget(targetLevel, { protectedLevelIds =
       ? liveRenderObject
       : null;
     if (!captureObject) continue;
-    if (!displayObjectIntersectsViewportForSuppression(captureObject)) continue;
+    const inViewport =
+      !allCandidatesVisible() && displayObjectIntersectsViewportForSuppression(captureObject, viewport);
+    if (!collectSurfaces && !inViewport) continue;
     if (tileObject && !tileIsActiveOnCanvasForSuppression(tileObject, context)) continue;
 
     const document = tileObject?.document ?? null;
     const elevation = Number(mesh?.elevation ?? document?.elevation ?? tileObject?.elevation ?? Number.NaN);
     const level = mesh?.level ?? tileObject?.level ?? document?.level ?? null;
-    addStrictSurfaceLevelMatches(
-      visibleLevelIds,
-      { mesh, object: tileObject, document: document ?? tileObject ?? null, level, elevation },
-      candidateLevelIds,
-      context,
-    );
+    const surface = { mesh, object: tileObject, document: document ?? tileObject ?? null, level, elevation };
+    const levelIds = inViewport
+      ? addStrictSurfaceLevelMatches(visibleLevelIds, surface, candidateLevelIds, context, inferenceCache)
+      : null;
+    if (collectSurfaces) {
+      surfaceCollection.entries.push({ surface, liveRenderObject, levelIds, levelTexture: false });
+    }
   }
 
+  if (collectSurfaces) surfaceCollection.complete = true;
   return remember(visibleLevelIds);
 }
 
@@ -960,18 +1501,25 @@ function getVisibleOverlayLevelIdsAboveTarget(targetLevel, { protectedLevelIds =
  * Return all currently visible overlay Levels above a target Level.
  *
  * @param {any} targetLevel
- * @param {{ protectedLevelIds?: Set<string>|null, context?: object|null }} [options]
+ * @param {{ protectedLevelIds?: Set<string>|null, context?: object|null, surfaceCollection?: { entries: object[], complete: boolean, inferenceCache?: object }|null }} [options]
  * @returns {Array<any>}
  * @private
  */
-function getVisibleOverlayLevelsAboveTarget(targetLevel, { protectedLevelIds = null, context = null } = {}) {
+function getVisibleOverlayLevelsAboveTarget(
+  targetLevel,
+  { protectedLevelIds = null, context = null, surfaceCollection = null } = {},
+) {
   if (!targetLevel) return [];
 
   const cacheKey = `${targetLevel?.id ?? ""}:${getLevelIdsCacheKey(protectedLevelIds)}:visible-overlay-levels`;
   const cache = context?.visibleOverlayLevelsByKey ?? null;
   if (cache?.has(cacheKey)) return cache.get(cacheKey) ?? [];
 
-  const visibleLevelIds = getVisibleOverlayLevelIdsAboveTarget(targetLevel, { protectedLevelIds, context });
+  const visibleLevelIds = getVisibleOverlayLevelIdsAboveTarget(targetLevel, {
+    protectedLevelIds,
+    context,
+    surfaceCollection,
+  });
   const value = visibleLevelIds.size
     ? getSceneLevels(canvas?.scene ?? null, context).filter((level) => visibleLevelIds.has(level?.id ?? null))
     : [];
@@ -980,31 +1528,17 @@ function getVisibleOverlayLevelsAboveTarget(targetLevel, { protectedLevelIds = n
 }
 
 /**
- * Return whether a live display object currently contributes visible pixels.
- *
- * @param {PIXI.DisplayObject|null|undefined} object
- * @returns {boolean}
- * @private
- */
-function displayObjectContributesVisiblePixels(object) {
-  if (!fxmPrimaryCanvasObjectIsLive(object)) return false;
-  if (object.visible === false || object.renderable === false) return false;
-
-  const alpha = Number(object.worldAlpha ?? object.alpha ?? 1);
-  return !(Number.isFinite(alpha) && alpha <= 0.001);
-}
-
-/**
  * Return whether a live display object intersects the current CSS viewport.
  *
  * @param {PIXI.DisplayObject|null|undefined} object
+ * @param {{ cssW: number, cssH: number }|null} [viewport]
  * @returns {boolean}
  * @private
  */
-function displayObjectIntersectsViewportForSuppression(object) {
+function displayObjectIntersectsViewportForSuppression(object, viewport = null) {
   if (!fxmPrimaryCanvasObjectIsLive(object)) return false;
 
-  const { cssW, cssH } = getCssViewportMetrics();
+  const { cssW, cssH } = viewport ?? getCssViewportMetrics();
   const padding = 8;
 
   try {
@@ -1081,7 +1615,7 @@ function collectVisibleSurfaceObjectsForLevelIds(levelIds, { context = null, inc
 
   if (!includeTiles) return remember(objects);
 
-  for (const mesh of getSuppressionContextTileMeshes(context)) {
+  for (const mesh of getSuppressionOverlayTileMeshes(levelIds, context)) {
     const tileObject = fxmLinkedPlaceableFromDisplayObject(mesh);
     const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, tileObject);
     const captureObject = displayObjectContributesVisiblePixels(mesh)
@@ -1130,32 +1664,7 @@ function mergeDisplayObjectLists(...lists) {
   return out;
 }
 
-/**
- * Prefer the live placeable-backed display object for a preserved upper-Level surface.
- *
- * Hover-driven native-Level reveal can be represented on the interactive mesh rather than the cached primary backing surface. When restoring visible upper overlays into a suppression mask, sample whichever display object currently mirrors what the viewer sees.
- *
- * @param {PIXI.DisplayObject|null|undefined} primaryObject
- * @param {object|null|undefined} linkedObject
- * @returns {PIXI.DisplayObject|null}
- * @private
- */
-function resolveLiveSurfaceDisplayObject(primaryObject, linkedObject) {
-  if (fxmIsCanvasLevelTexture(primaryObject)) {
-    return fxmPrimaryCanvasObjectIsLive(primaryObject) ? primaryObject : null;
-  }
-
-  for (const object of [
-    linkedObject?.mesh ?? null,
-    linkedObject?.primaryMesh ?? null,
-    linkedObject?.sprite ?? null,
-    primaryObject ?? null,
-    linkedObject ?? null,
-  ]) {
-    if (fxmPrimaryCanvasObjectIsLive(object)) return object;
-  }
-  return null;
-}
+let resolveLiveSurfaceDisplayObject = sharedResolveLiveSurfaceDisplayObject;
 
 /**
  * Return whether a tile currently contributes a visible live surface on the canvas.
@@ -1171,8 +1680,7 @@ function tileIsActiveOnCanvasForSuppression(tile, context = null) {
   if (isDocumentOnCurrentCanvasLevel(tile.document ?? null, tile.document?.elevation ?? tile?.elevation ?? Number.NaN))
     return true;
 
-  const primaryMeshes = getSuppressionContextTileMeshes(context);
-  const meshes = primaryMeshes.length ? primaryMeshes : [tile?.mesh ?? null];
+  const meshes = getSuppressionContextTileMeshesForTile(tile, context);
   for (const mesh of meshes) {
     if (!fxmPrimaryCanvasObjectIsLive(mesh)) continue;
 
@@ -1187,12 +1695,10 @@ function tileIsActiveOnCanvasForSuppression(tile, context = null) {
     const worldAlpha = Number(mesh?.worldAlpha ?? mesh?.alpha ?? tile?.alpha ?? tile?.document?.alpha ?? 0);
     if (meshVisible !== false && renderable !== false && worldAlpha > 0.001) return true;
 
-    const hoverFade = fxmGetPublicHoverFadeState(mesh, tile);
+    const hoverFade = getRenderedHoverFadeState(mesh, tile);
     if (hoverFade?.faded) return true;
 
-    const fadeOcclusion = Number(
-      mesh?.fadeOcclusion ?? mesh?.shader?.uniforms?.fadeOcclusion ?? hoverFade?.occlusion ?? 0,
-    );
+    const fadeOcclusion = Number(Math.max(getRenderedOcclusionState(mesh)?.fade ?? 0, hoverFade?.occlusion ?? 0));
     if (Number.isFinite(fadeOcclusion) && fadeOcclusion > 0) return true;
   }
 
@@ -1204,14 +1710,14 @@ function tileIsActiveOnCanvasForSuppression(tile, context = null) {
  *
  * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} [surface]
  * @param {any|null|undefined} targetLevel
- * @param {{ protectedLevelIds?: Set<string>|null, overlayLevels?: Array<any>|null, context?: object|null }} [options]
+ * @param {{ protectedLevelIds?: Set<string>|null, overlayLevels?: Array<any>|null, overlayLevelIds?: Set<string>|null, context?: object|null }} [options]
  * @returns {boolean}
  * @private
  */
 function surfaceBelongsToVisibleOverlayLevels(
   { mesh = null, object = null, document = null, level = null, elevation = Number.NaN } = {},
   targetLevel,
-  { protectedLevelIds = null, overlayLevels = null, context = null } = {},
+  { protectedLevelIds = null, overlayLevels = null, overlayLevelIds = null, context = null } = {},
 ) {
   if (!targetLevel) return false;
 
@@ -1220,14 +1726,14 @@ function surfaceBelongsToVisibleOverlayLevels(
     : getVisibleOverlayLevelsAboveTarget(targetLevel, { protectedLevelIds, context });
   if (!activeOverlayLevels.length) return false;
 
-  const overlayLevelIds = new Set(
-    activeOverlayLevels.map((candidate) => candidate?.id).filter((id) => typeof id === "string" && id.length),
-  );
-  if (!overlayLevelIds.size) return false;
+  const activeOverlayLevelIds =
+    overlayLevelIds ??
+    new Set(activeOverlayLevels.map((candidate) => candidate?.id).filter((id) => typeof id === "string" && id.length));
+  if (!activeOverlayLevelIds.size) return false;
 
-  if (surfaceStrictlyTargetsLevelIds({ mesh, object, document, level, elevation }, protectedLevelIds, context))
-    return false;
-  return surfaceStrictlyTargetsLevelIds({ mesh, object, document, level, elevation }, overlayLevelIds, context);
+  const levelIds = getStrictSurfaceLevelMatchIds({ mesh, object, document, level, elevation }, context, null, true);
+  if (surfaceLevelIdsIntersect(levelIds, protectedLevelIds)) return false;
+  return surfaceLevelIdsIntersect(levelIds, activeOverlayLevelIds);
 }
 
 /**
@@ -1255,20 +1761,27 @@ function collectUpperSurfaceObjectsForTargetLevel(
     return value;
   };
 
-  const overlayLevels = getVisibleOverlayLevelsAboveTarget(targetLevel, { protectedLevelIds, context });
-  if (!overlayLevels.length) return remember([]);
-
+  let overlayLevels = null;
+  if (context?.syncedLiveLevelSurfaceState !== true) {
+    overlayLevels = getVisibleOverlayLevelsAboveTarget(targetLevel, { protectedLevelIds, context });
+    if (!overlayLevels.length) return remember([]);
+  }
   syncSuppressionLiveLevelState(context);
 
-  const persistentCacheKey = `${upperSurfaceObjectsPersistentCacheKey(
-    targetLevel,
-    protectedLevelIds,
-    context,
-  )}:revealed:${includeRevealed ? 1 : 0}`;
-  const persistentObjects = getCachedPersistentUpperSurfaceObjects(persistentCacheKey);
+  /** Reuse validated ownership before repeating visible-overlay discovery. */
+  const baseKey = upperSurfaceObjectsPersistentCacheKey(targetLevel, protectedLevelIds, context);
+  const persistentCacheKey = baseKey ? `${baseKey}:revealed:${includeRevealed ? 1 : 0}` : null;
+  const persistentObjects = getCachedPersistentUpperSurfaceObjects(persistentCacheKey, context);
   if (persistentObjects) return remember(persistentObjects);
 
+  const surfaceCollection = overlayLevels ? null : { entries: [], complete: false };
+  overlayLevels ??= getVisibleOverlayLevelsAboveTarget(targetLevel, { protectedLevelIds, context, surfaceCollection });
+  if (!overlayLevels.length) return remember(rememberPersistentUpperSurfaceObjects(persistentCacheKey, [], context));
+
   const protectedImagePaths = getProtectedLevelImagePaths(protectedLevelIds, context);
+  const overlayLevelIds = new Set(
+    overlayLevels.map((candidate) => candidate?.id).filter((id) => typeof id === "string" && id.length),
+  );
   const objects = [];
   const seen = new Set();
   const push = (object) => {
@@ -1276,6 +1789,26 @@ function collectUpperSurfaceObjectsForTargetLevel(
     seen.add(object);
     objects.push(object);
   };
+
+  if (surfaceCollection?.complete) {
+    for (const { surface, liveRenderObject, levelIds, levelTexture } of surfaceCollection.entries) {
+      const captureObject = displayObjectContributesVisiblePixels(surface.mesh)
+        ? surface.mesh
+        : displayObjectContributesVisiblePixels(liveRenderObject)
+        ? liveRenderObject
+        : null;
+      if (!captureObject) continue;
+      if (levelTexture && surfaceUsesProtectedLevelImagePaths(surface, protectedImagePaths, context)) continue;
+      const ids = levelIds ?? getStrictSurfaceLevelMatchIds(surface, context, surfaceCollection.inferenceCache, true);
+      if (surfaceLevelIdsIntersect(ids, protectedLevelIds) || !surfaceLevelIdsIntersect(ids, overlayLevelIds)) continue;
+      if (!includeRevealed) {
+        const revealObject = liveRenderObject ?? captureObject;
+        if (getCanvasLiveLevelSurfaceRevealState(revealObject, { ...surface, mesh: revealObject }).revealed) continue;
+      }
+      push(captureObject);
+    }
+    return remember(rememberPersistentUpperSurfaceObjects(persistentCacheKey, objects, context));
+  }
 
   for (const mesh of getSuppressionContextLevelTextures(context)) {
     const object = mesh?.object ?? null;
@@ -1301,6 +1834,7 @@ function collectUpperSurfaceObjectsForTargetLevel(
       !surfaceBelongsToVisibleOverlayLevels({ mesh, object, document, level, elevation }, targetLevel, {
         protectedLevelIds,
         overlayLevels,
+        overlayLevelIds,
         context,
       })
     )
@@ -1319,7 +1853,7 @@ function collectUpperSurfaceObjectsForTargetLevel(
     push(captureObject);
   }
 
-  for (const mesh of getSuppressionContextTileMeshes(context)) {
+  for (const mesh of getSuppressionOverlayTileMeshes(overlayLevelIds, context)) {
     const tileObject = fxmLinkedPlaceableFromDisplayObject(mesh);
     const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, tileObject);
     const captureObject = displayObjectContributesVisiblePixels(mesh)
@@ -1338,7 +1872,7 @@ function collectUpperSurfaceObjectsForTargetLevel(
       !surfaceBelongsToVisibleOverlayLevels(
         { mesh, object: tileObject, document: document ?? tileObject ?? null, level, elevation },
         targetLevel,
-        { protectedLevelIds, overlayLevels, context },
+        { protectedLevelIds, overlayLevels, overlayLevelIds, context },
       )
     )
       continue;
@@ -1356,7 +1890,7 @@ function collectUpperSurfaceObjectsForTargetLevel(
     push(captureObject);
   }
 
-  return remember(rememberPersistentUpperSurfaceObjects(persistentCacheKey, objects));
+  return remember(rememberPersistentUpperSurfaceObjects(persistentCacheKey, objects, context));
 }
 
 /**
@@ -1409,7 +1943,10 @@ function getSuppressionSurfaceObjectLevelId(object, context = null) {
       elevation,
     },
     context,
+    null,
+    true,
   );
+  if (typeof levelIds === "string") return levelIds;
   if (levelIds.size !== 1) return null;
   return String(levelIds.values().next().value ?? "") || null;
 }
@@ -1613,6 +2150,10 @@ function orderSuppressionSurfaceOperations({
   suppressObjects = [],
   context = null,
 } = {}) {
+  /** Ordering requires both preserved and suppressed surfaces. */
+  if ((!preserveObjects?.length && !preserveSurfaceGroups?.length) || !suppressObjects?.length) {
+    return { surfaceOperations: [], preserveObjects, preserveSurfaceGroups, suppressObjects };
+  }
   const byLevel = new Map();
   const remainingPreserveObjects = [];
   const remainingPreserveSurfaceGroups = [];
@@ -1685,34 +2226,6 @@ function orderSuppressionSurfaceOperations({
     preserveSurfaceGroups: remainingPreserveSurfaceGroups,
     suppressObjects: remainingSuppressObjects,
   };
-}
-
-/**
- * Destroy a render texture after the current render cycle has completed.
- *
- * During viewport or resolution changes, layer sprites and filter uniforms can still reference the previous render texture for the active frame while a replacement texture is being allocated. Deferring destruction avoids null texture metadata during PIXI sprite rendering.
- *
- * @param {PIXI.RenderTexture|null} texture
- * @returns {void}
- * @private
- */
-function destroyRenderTextureDeferred(texture) {
-  if (!texture || texture.destroyed) return;
-
-  const destroy = () => {
-    try {
-      if (!texture.destroyed) texture.destroy(true);
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-  };
-
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(() => requestAnimationFrame(destroy));
-    return;
-  }
-
-  setTimeout(destroy, 0);
 }
 
 /**
@@ -2168,7 +2681,7 @@ function rebuildCombinedCutoutFromBase(
 /**
  * Manages shared scene-level allow / cutout / token masks for particles and filters.
  *
- * This is implemented as a lazy singleton; use {@link SceneMaskManager.instance} to obtain the shared instance.
+ * Access the shared masks through {@link SceneMaskManager.instance}.
  */
 export class SceneMaskManager {
   constructor() {
@@ -2206,7 +2719,16 @@ export class SceneMaskManager {
      */
     this._sharedCoverageRefreshFrameKey = null;
     this._sharedCoverageContentRevision = 0;
+    this._screenTilePaintSerial = 0;
+    this._screenTileView = null;
     this._sharedCoverageTileRestrictions = null;
+    /** Independent content keys prevent token animation from invalidating unchanged tile pixels. */
+    this._sharedCoverageTokenContentKey = null;
+    this._sharedCoverageTokenAnimationFrame = null;
+    this._lastSharedCoverageTokenAnimationFrame = null;
+    this._sharedCoverageTileContentKey = null;
+    this._sharedCoverageParticleTilesContentKey = null;
+    this._sharedCoverageFilterTilesContentKey = null;
 
     /** @type {boolean} */
     this._baseParticlesSoft = false;
@@ -2442,56 +2964,67 @@ export class SceneMaskManager {
   }) {
     const sourceAtlas = getMaskRenderTextureWorldAtlas(sourceMask);
     const signaturesMatchCoordinates = coverageSignatures?.includeOffscreen === !!sourceAtlas;
+    const suppliedTileKey =
+      signaturesMatchCoordinates && typeof coverageSignatures?.tiles === "string" ? coverageSignatures.tiles : null;
     const tileKey =
       needTokens || needTiles || needParticleTiles || needFilterTiles
-        ? signaturesMatchCoordinates && typeof coverageSignatures?.tiles === "string"
-          ? coverageSignatures.tiles
-          : buildBelowTileMaskCoverageSignature({ includeOffscreen: !!sourceAtlas, tileSelection })
+        ? suppliedTileKey ?? buildBelowTileMaskCoverageSignature({ includeOffscreen: !!sourceAtlas, tileSelection })
         : "tiles:0";
+    const tokenAnimation = { frame: null };
     const tokenKey = needTokens
       ? signaturesMatchCoordinates && typeof coverageSignatures?.tokens === "string"
         ? coverageSignatures.tokens
-        : buildBelowTokenMaskCoverageSignature({ includeOffscreen: !!sourceAtlas, tileCoverageSignature: tileKey })
+        : buildBelowTokenMaskCoverageSignature({
+            includeOffscreen: !!sourceAtlas,
+            tileCoverageSignature: tileKey,
+            animationState: tokenAnimation,
+          })
       : "tokens:0";
-    const surfaceKey = canvas?.level
-      ? getCanvasLiveLevelSurfaceState(canvas.scene, { presynced: true, includeTransientFades: false }).key
-      : "";
+    this._lastSharedCoverageTokenAnimationFrame = tokenAnimation.frame;
+    const surfaceState = canvas?.level
+      ? getCanvasLiveLevelSurfaceState(canvas.scene, {
+          presynced: true,
+          includeTransientFades: false,
+          cameraInvalidates: !sourceAtlas,
+        })
+      : null;
+    const surfaceKey = surfaceState ? surfaceState.__fxmasterSignatureKey ?? surfaceState.key : "";
     this._lastSharedCoverageTokenKey = needTokens ? tokenKey : null;
+    let coordinates;
     if (sourceAtlas) {
-      return [
+      coordinates = [
         canvas?.scene?.id ?? "scene",
         "world-atlas-coverage",
         sourceMask?.__fxmasterSceneAllowMaskCacheKey ?? "mask",
         Number(width || 0).toFixed(3),
         Number(height || 0).toFixed(3),
         Number(resolution || 1).toFixed(4),
-        tokenKey,
-        tileKey,
-        surfaceKey,
-        needTokens ? 1 : 0,
-        needTiles ? 1 : 0,
-        needParticleTiles ? 1 : 0,
-        needFilterTiles ? 1 : 0,
-      ].join("|");
+      ];
+    } else {
+      const r = canvas?.app?.renderer ?? null;
+      const viewW = r?.view?.width ?? r?.screen?.width ?? width ?? 0;
+      const viewH = r?.view?.height ?? r?.screen?.height ?? height ?? 0;
+      const M =
+        canvas?.level || needTiles || needParticleTiles || needFilterTiles ? rawStageMatrix() : snappedStageMatrix();
+      const cameraKey = matrixCacheKey(M);
+      coordinates = [
+        canvas?.scene?.id ?? "scene",
+        Number(viewW || 0).toFixed(3),
+        Number(viewH || 0).toFixed(3),
+        Number(width || 0).toFixed(3),
+        Number(height || 0).toFixed(3),
+        Number(resolution || 1).toFixed(4),
+        cameraKey,
+      ];
     }
+    const content = [...coordinates, surfaceKey];
+    this._lastSharedCoverageTokenContentKey = needTokens ? [...content, tokenKey].join("|") : null;
+    this._lastSharedCoverageTileContentKey = [...content, tileKey].join("|");
 
-    const r = canvas?.app?.renderer ?? null;
-    const viewW = r?.view?.width ?? r?.screen?.width ?? width ?? 0;
-    const viewH = r?.view?.height ?? r?.screen?.height ?? height ?? 0;
-    const M =
-      canvas?.level || needTiles || needParticleTiles || needFilterTiles ? rawStageMatrix() : snappedStageMatrix();
-    const cameraKey = matrixCacheKey(M);
     return [
-      canvas?.scene?.id ?? "scene",
-      Number(viewW || 0).toFixed(3),
-      Number(viewH || 0).toFixed(3),
-      Number(width || 0).toFixed(3),
-      Number(height || 0).toFixed(3),
-      Number(resolution || 1).toFixed(4),
-      cameraKey,
+      ...content,
       tokenKey,
       tileKey,
-      surfaceKey,
       needTokens ? 1 : 0,
       needTiles ? 1 : 0,
       needParticleTiles ? 1 : 0,
@@ -2531,8 +3064,78 @@ export class SceneMaskManager {
     if (!texture) return;
     this[key] = null;
     destroyRenderTextureDeferred(texture);
-    if (key === "_tokensRT") this._belowTokenCoverageSignature = null;
+    if (key === "_tokensRT") {
+      this._belowTokenCoverageSignature = null;
+      this._sharedCoverageTokenContentKey = null;
+      this._sharedCoverageTokenAnimationFrame = null;
+      this._lastSharedCoverageTokenAnimationFrame = null;
+    } else if (key === "_tilesVisibleRT") {
+      this._sharedCoverageTileContentKey = null;
+      this._screenTileView = null;
+    } else if (key === "_tilesRT") this._sharedCoverageParticleTilesContentKey = null;
+    else if (key === "_tilesFiltersRT") this._sharedCoverageFilterTilesContentKey = null;
     this._sharedCoverageRefreshFrameKey = null;
+  }
+
+  /** Retain the projection and canvas ownership of the last committed tile-only screen mask. */
+  _rememberSharedCoverageCamera(screenTilesOnly) {
+    const matrix = rawStageMatrix();
+    this._sharedCoverageCameraKey = matrixCacheKey(matrix);
+    if (
+      !screenTilesOnly ||
+      !canvas.level ||
+      game.release.generation !== 14 ||
+      !Number.isFinite(matrix.a) ||
+      !Number.isFinite(matrix.b) ||
+      !Number.isFinite(matrix.c) ||
+      !Number.isFinite(matrix.d) ||
+      !Number.isFinite(matrix.tx) ||
+      !Number.isFinite(matrix.ty)
+    ) {
+      this._screenTileView = null;
+      return;
+    }
+    const view = (this._screenTileView ??= {});
+    view.board = canvas;
+    view.scene = canvas.scene;
+    view.level = canvas.level;
+    view.renderer = canvas.app.renderer;
+    view.a = matrix.a;
+    view.b = matrix.b;
+    view.c = matrix.c;
+    view.d = matrix.d;
+  }
+
+  /** A translation already requires a full visible-tile repaint. A unique key keeps the next independent request at rest on the full validation path. */
+  _usePanTilePaintKey(spec) {
+    const supplied = spec.coverageSignatures;
+    if (supplied?.includeOffscreen === false && typeof supplied.tiles === "string") return false;
+    const view = this._screenTileView;
+    if (
+      !view ||
+      this !== SceneMaskManager.instance ||
+      !canvas.ready ||
+      canvas.loading ||
+      view.board !== canvas ||
+      view.scene !== canvas.scene ||
+      view.level !== canvas.level ||
+      view.renderer !== canvas.app.renderer ||
+      this.usesWorldAtlasCoverage()
+    )
+      return false;
+    const matrix = rawStageMatrix();
+    if (
+      matrix.a !== view.a ||
+      matrix.b !== view.b ||
+      matrix.c !== view.c ||
+      matrix.d !== view.d ||
+      !Number.isFinite(matrix.tx) ||
+      !Number.isFinite(matrix.ty) ||
+      this._sharedCoverageCameraKey === matrixCacheKey(matrix)
+    )
+      return false;
+    spec.coverageSignatures = { includeOffscreen: false, tiles: `pan-repaint:${++this._screenTilePaintSerial}` };
+    return true;
   }
 
   /**
@@ -2542,7 +3145,7 @@ export class SceneMaskManager {
    *
    * A prepared key reuses content checks and tile restriction selection only during the synchronous render pass that validated them. Later refresh calls perform full validation even within the same animation frame.
    *
-   * Caller-supplied signatures apply only before source synchronization and must match the coverage coordinate mode. A changed screen-space camera permits deferring content checks until source synchronization when core state is already current.
+   * Caller-supplied signatures apply only before source synchronization and must match the coverage coordinate mode. A changed screen-space camera or an advanced dynamic-ring frame permits deferring tile selection, restriction checks and content keys until source synchronization when core state is already current. Token and tile captures have separate content keys; suppression targets copy the identical visible tile coverage.
    *
    * @param {{ needTokens?: boolean, needTiles?: boolean, force?: boolean, presyncedDynamicCoverage?: boolean, presyncedCoreState?: boolean, preparedCoverageKey?: string|null, coverageSignatures?:object|null }} [options]
    * @returns {{ cssW:number, cssH:number, resolution:number, refreshed:boolean, key?:string, revision?:number }}
@@ -2567,6 +3170,7 @@ export class SceneMaskManager {
     const demandKey = `${needsTokens}:${needsTiles}:${wantsParticleTiles}:${wantsFilterTiles}`;
 
     if (!needsTokens && !needsTiles) {
+      this._screenTileView = null;
       this._destroySharedCoverageTexture("_tokensRT");
       this._destroySharedCoverageTexture("_tilesRT");
       this._destroySharedCoverageTexture("_tilesFiltersRT");
@@ -2598,6 +3202,7 @@ export class SceneMaskManager {
       (!preparedRestrictions.filters || this._coverageTextureValid(this._tilesFiltersRT, spec)) &&
       this._sharedCoverageSourceMask === sourceMask &&
       this._sharedCoverageSourceKey === (sourceMask?.__fxmasterSceneAllowMaskCacheKey ?? null) &&
+      (!needsTokens || !this.hasAnimatedTokenCoverageChange()) &&
       this._sharedCoverageCameraKey === matrixCacheKey(rawStageMatrix())
     ) {
       return {
@@ -2610,21 +3215,44 @@ export class SceneMaskManager {
       };
     }
 
+    const animatedTokensChanged =
+      !force &&
+      needsLiveCoverage &&
+      !presyncedDynamicCoverage &&
+      presyncedCoreState === true &&
+      !sourceMask &&
+      needsTokens &&
+      this.hasAnimatedTokenCoverageChange();
+    if (animatedTokensChanged) collectBelowTokenMaskTokens();
+
+    const checkAfterSync =
+      !force &&
+      needsLiveCoverage &&
+      !presyncedDynamicCoverage &&
+      presyncedCoreState === true &&
+      !sourceMask &&
+      (this._sharedCoverageCameraKey !== matrixCacheKey(rawStageMatrix()) || animatedTokensChanged);
+
     const includeOffscreenCoverage = !!sourceMask;
     const tileSelection =
-      wantsParticleTiles || wantsFilterTiles
+      !checkAfterSync && (wantsParticleTiles || wantsFilterTiles)
         ? createTileMaskSelection({ includeOffscreen: includeOffscreenCoverage })
         : null;
-    const needsParticleTiles =
+    let validatedTileSelection = tileSelection;
+    let needsParticleTiles =
+      !checkAfterSync &&
       wantsParticleTiles &&
       hasActiveTileRestrictionsForMask("particles", { includeOffscreen: includeOffscreenCoverage, tileSelection });
-    const needsFilterTiles =
+    let needsFilterTiles =
+      !checkAfterSync &&
       wantsFilterTiles &&
       hasActiveTileRestrictionsForMask("filters", { includeOffscreen: includeOffscreenCoverage, tileSelection });
-    const particleTilesValid = !needsParticleTiles || this._coverageTextureValid(this._tilesRT, spec);
-    const filterTilesValid = !needsFilterTiles || this._coverageTextureValid(this._tilesFiltersRT, spec);
-    const tilesValid = !needsTiles || (particleTilesValid && filterTilesValid && visibleTilesValid);
+    let particleTilesValid = !needsParticleTiles || this._coverageTextureValid(this._tilesRT, spec);
+    let filterTilesValid = !needsFilterTiles || this._coverageTextureValid(this._tilesFiltersRT, spec);
+    let tilesValid = !needsTiles || (particleTilesValid && filterTilesValid && visibleTilesValid);
 
+    const screenTilesOnly = needsTiles && !needsTokens && !sourceMask;
+    let skippedTileScan = false;
     const keySpec = {
       width,
       height,
@@ -2635,16 +3263,19 @@ export class SceneMaskManager {
       needFilterTiles: needsFilterTiles,
       sourceMask,
     };
-    const checkAfterSync =
-      !force &&
-      needsLiveCoverage &&
-      !presyncedDynamicCoverage &&
-      presyncedCoreState === true &&
-      !sourceMask &&
-      this._sharedCoverageCameraKey !== matrixCacheKey(rawStageMatrix());
-    let frameKey = checkAfterSync
-      ? null
-      : this._sharedCoverageFrameKey({ ...keySpec, coverageSignatures, tileSelection });
+    let frameKey = null;
+    if (!checkAfterSync) {
+      const initialSpec = { ...keySpec, coverageSignatures, tileSelection };
+      if (
+        screenTilesOnly &&
+        visibleTilesValid &&
+        !force &&
+        presyncedCoreState === true &&
+        presyncedDynamicCoverage === true
+      )
+        skippedTileScan = this._usePanTilePaintKey(initialSpec);
+      frameKey = this._sharedCoverageFrameKey(initialSpec);
+    }
     const reuse = () => {
       if (!needsTokens) this._destroySharedCoverageTexture("_tokensRT");
       if (!needsParticleTiles) this._destroySharedCoverageTexture("_tilesRT");
@@ -2653,9 +3284,10 @@ export class SceneMaskManager {
       this._sharedCoverageRefreshFrameKey = frameKey;
       this._sharedCoverageSourceMask = sourceMask;
       this._sharedCoverageSourceKey = sourceMask?.__fxmasterSceneAllowMaskCacheKey ?? null;
-      this._sharedCoverageCameraKey = matrixCacheKey(rawStageMatrix());
+      this._rememberSharedCoverageCamera(screenTilesOnly);
       this._sharedCoverageDemandKey = demandKey;
       this._sharedCoverageTileRestrictions = { particles: needsParticleTiles, filters: needsFilterTiles };
+      this._sharedCoverageTokenAnimationFrame = this._lastSharedCoverageTokenAnimationFrame;
 
       return {
         cssW: width,
@@ -2670,6 +3302,7 @@ export class SceneMaskManager {
       return reuse();
 
     if (needsLiveCoverage && !presyncedDynamicCoverage) {
+      validatedTileSelection = null;
       if (!this._syncDynamicCoverageSources({ presyncedCoreState })) {
         this._sharedCoverageRefreshFrameKey = null;
         this._sharedCoverageTileRestrictions = null;
@@ -2677,35 +3310,117 @@ export class SceneMaskManager {
 
         return { cssW: width, cssH: height, resolution: res, refreshed: false, deferred: true };
       }
+      if (checkAfterSync) {
+        const syncedSelection =
+          wantsParticleTiles || wantsFilterTiles
+            ? createTileMaskSelection({ includeOffscreen: includeOffscreenCoverage })
+            : null;
+        needsParticleTiles =
+          wantsParticleTiles &&
+          hasActiveTileRestrictionsForMask("particles", {
+            includeOffscreen: includeOffscreenCoverage,
+            tileSelection: syncedSelection,
+          });
+        needsFilterTiles =
+          wantsFilterTiles &&
+          hasActiveTileRestrictionsForMask("filters", {
+            includeOffscreen: includeOffscreenCoverage,
+            tileSelection: syncedSelection,
+          });
+        particleTilesValid = !needsParticleTiles || this._coverageTextureValid(this._tilesRT, spec);
+        filterTilesValid = !needsFilterTiles || this._coverageTextureValid(this._tilesFiltersRT, spec);
+        tilesValid = !needsTiles || (particleTilesValid && filterTilesValid && visibleTilesValid);
+        keySpec.needParticleTiles = needsParticleTiles;
+        keySpec.needFilterTiles = needsFilterTiles;
+        keySpec.tileSelection = syncedSelection;
+        validatedTileSelection = syncedSelection;
+        if (screenTilesOnly && visibleTilesValid) skippedTileScan = this._usePanTilePaintKey(keySpec);
+      }
       frameKey = this._sharedCoverageFrameKey(keySpec);
       if (!force && tokensValid && tilesValid && this._sharedCoverageRefreshFrameKey === frameKey) return reuse();
     }
 
-    invalidateBelowObjectCoverageCaches();
+    const repaintTokens =
+      needsTokens &&
+      (force || !tokensValid || this._sharedCoverageTokenContentKey !== this._lastSharedCoverageTokenContentKey);
+    const repaintTiles =
+      needsTiles &&
+      (force || !visibleTilesValid || this._sharedCoverageTileContentKey !== this._lastSharedCoverageTileContentKey);
+    this._sharedCoverageRefreshFrameKey = null;
+    this._sharedCoverageTileRestrictions = null;
+    const renderer = canvas?.app?.renderer;
+    if (!renderer) return { cssW: width, cssH: height, resolution: res, refreshed: false, deferred: true };
+    let complete = true;
+    /** A painter may recover from a failed submission and leave only part of the mask populated. */
+    const paintContent = (paint, texture, options, key) => {
+      const before = getRenderTexturePassFailureRevision(renderer);
+      paint(texture, options);
+      if (getRenderTexturePassFailureRevision(renderer) === before) return key;
+      complete = false;
+      return null;
+    };
+    const copyTileContent = (texture, restrictionKind) => {
+      if (this._sharedCoverageTileContentKey && copyMaskRenderTexture(this._tilesVisibleRT, texture))
+        return this._lastSharedCoverageTileContentKey;
+      return paintContent(
+        repaintTilesMaskInto,
+        texture,
+        { mode: "suppression", restrictionKind },
+        this._lastSharedCoverageTileContentKey,
+      );
+    };
+    if (repaintTokens || repaintTiles) invalidateBelowObjectCoverageCaches();
     if (needsTokens) {
-      this._tokensRT = ensureRenderTexture(this._tokensRT, { width, height, resolution: res });
-      if (sourceMask) copyMaskRenderTextureMetadata(sourceMask, this._tokensRT);
-      else clearMaskRenderTextureMetadata(this._tokensRT);
-      repaintTokensMaskInto(this._tokensRT);
-      this._belowTokenCoverageSignature = this._lastSharedCoverageTokenKey;
+      if (repaintTokens) {
+        this._sharedCoverageTokenContentKey = null;
+        this._tokensRT = ensureRenderTexture(this._tokensRT, { width, height, resolution: res });
+        if (sourceMask) copyMaskRenderTextureMetadata(sourceMask, this._tokensRT);
+        else clearMaskRenderTextureMetadata(this._tokensRT);
+        this._sharedCoverageTokenContentKey = paintContent(
+          repaintTokensMaskInto,
+          this._tokensRT,
+          undefined,
+          this._lastSharedCoverageTokenContentKey,
+        );
+      }
+      this._belowTokenCoverageSignature = this._sharedCoverageTokenContentKey ? this._lastSharedCoverageTokenKey : null;
     } else {
       this._destroySharedCoverageTexture("_tokensRT");
     }
 
     if (needsTiles) {
-      this._tilesVisibleRT = ensureRenderTexture(this._tilesVisibleRT, { width, height, resolution: res });
-      if (sourceMask) copyMaskRenderTextureMetadata(sourceMask, this._tilesVisibleRT);
-      else clearMaskRenderTextureMetadata(this._tilesVisibleRT);
-      repaintTilesMaskInto(this._tilesVisibleRT, { mode: "visible" });
+      if (repaintTiles) {
+        this._sharedCoverageTileContentKey = null;
+        this._tilesVisibleRT = ensureRenderTexture(this._tilesVisibleRT, { width, height, resolution: res });
+        if (sourceMask) copyMaskRenderTextureMetadata(sourceMask, this._tilesVisibleRT);
+        else clearMaskRenderTextureMetadata(this._tilesVisibleRT);
+        this._sharedCoverageTileContentKey = paintContent(
+          repaintTilesMaskInto,
+          this._tilesVisibleRT,
+          {
+            mode: "visible",
+            batchUnoccludedRadial: skippedTileScan,
+            tileSelection: !needsTokens && !sourceMask && visibleTilesValid ? validatedTileSelection : null,
+          },
+          this._lastSharedCoverageTileContentKey,
+        );
+      }
     } else {
       this._destroySharedCoverageTexture("_tilesVisibleRT");
     }
 
     if (needsParticleTiles) {
-      this._tilesRT = ensureRenderTexture(this._tilesRT, { width, height, resolution: res });
-      if (sourceMask) copyMaskRenderTextureMetadata(sourceMask, this._tilesRT);
-      else clearMaskRenderTextureMetadata(this._tilesRT);
-      repaintTilesMaskInto(this._tilesRT, { mode: "suppression", restrictionKind: "particles" });
+      if (
+        repaintTiles ||
+        !particleTilesValid ||
+        this._sharedCoverageParticleTilesContentKey !== this._lastSharedCoverageTileContentKey
+      ) {
+        this._sharedCoverageParticleTilesContentKey = null;
+        this._tilesRT = ensureRenderTexture(this._tilesRT, { width, height, resolution: res });
+        if (sourceMask) copyMaskRenderTextureMetadata(sourceMask, this._tilesRT);
+        else clearMaskRenderTextureMetadata(this._tilesRT);
+        this._sharedCoverageParticleTilesContentKey = copyTileContent(this._tilesRT, "particles");
+      }
     } else {
       /**
        * When no active tile restricts particles, the suppression tile mask is identical to the visible tile mask. Leave the dedicated texture null so getMasks("particles") can fall back to the shared visible mask.
@@ -2714,22 +3429,30 @@ export class SceneMaskManager {
     }
 
     if (needsFilterTiles) {
-      this._tilesFiltersRT = ensureRenderTexture(this._tilesFiltersRT, { width, height, resolution: res });
-      if (sourceMask) copyMaskRenderTextureMetadata(sourceMask, this._tilesFiltersRT);
-      else clearMaskRenderTextureMetadata(this._tilesFiltersRT);
-      repaintTilesMaskInto(this._tilesFiltersRT, { mode: "suppression", restrictionKind: "filters" });
+      if (
+        repaintTiles ||
+        !filterTilesValid ||
+        this._sharedCoverageFilterTilesContentKey !== this._lastSharedCoverageTileContentKey
+      ) {
+        this._sharedCoverageFilterTilesContentKey = null;
+        this._tilesFiltersRT = ensureRenderTexture(this._tilesFiltersRT, { width, height, resolution: res });
+        if (sourceMask) copyMaskRenderTextureMetadata(sourceMask, this._tilesFiltersRT);
+        else clearMaskRenderTextureMetadata(this._tilesFiltersRT);
+        this._sharedCoverageFilterTilesContentKey = copyTileContent(this._tilesFiltersRT, "filters");
+      }
     } else {
       this._destroySharedCoverageTexture("_tilesFiltersRT");
     }
 
+    this._sharedCoverageContentRevision = (this._sharedCoverageContentRevision + 1) >>> 0;
+    if (!complete) return { cssW: width, cssH: height, resolution: res, refreshed: true };
     this._sharedCoverageRefreshFrameKey = frameKey;
     this._sharedCoverageSourceMask = sourceMask;
     this._sharedCoverageSourceKey = sourceMask?.__fxmasterSceneAllowMaskCacheKey ?? null;
-    this._sharedCoverageCameraKey = matrixCacheKey(rawStageMatrix());
+    this._rememberSharedCoverageCamera(screenTilesOnly);
     this._sharedCoverageDemandKey = demandKey;
     this._sharedCoverageTileRestrictions = { particles: needsParticleTiles, filters: needsFilterTiles };
-    this._sharedCoverageContentRevision = (this._sharedCoverageContentRevision + 1) >>> 0;
-
+    this._sharedCoverageTokenAnimationFrame = this._lastSharedCoverageTokenAnimationFrame;
     return {
       cssW: width,
       cssH: height,
@@ -3062,6 +3785,28 @@ export class SceneMaskManager {
   }
 
   /**
+   * Collect suppression inputs for an ordered stack mask.
+   *
+   * @param {Array<object>} operators
+   * @param {"particles"|"filters"} kind
+   * @param {object} context
+   * @returns {{weatherRegions:Array<object>,suppressionRegions:Array<object>,soft:boolean}}
+   */
+  _collectStackSuppressionInputs(operators, kind, context) {
+    return collectSuppressionInputsForOperatorRows(operators, kind, context);
+  }
+
+  /**
+   * Build or reuse the allow texture for an ordered stack mask.
+   *
+   * @param {object} options
+   * @returns {PIXI.RenderTexture|null}
+   */
+  _buildStackSceneAllowMask(options) {
+    return buildSceneAllowMaskRT(options);
+  }
+
+  /**
    * Retrieve a stack-row-specific mask bundle using only the supplied suppression operators.
    *
    * @param {"particles"|"filters"} kind
@@ -3109,12 +3854,12 @@ export class SceneMaskManager {
     }
 
     const context = createSuppressionRefreshContext({ presyncedLiveLevelState: presyncedCoreState });
-    const { weatherRegions, suppressionRegions, soft } = collectSuppressionInputsForOperatorRows(
+    const { weatherRegions, suppressionRegions, soft } = this._collectStackSuppressionInputs(
       operators,
       normalizedKind,
       context,
     );
-    entry.base = buildSceneAllowMaskRT({
+    entry.base = this._buildStackSceneAllowMask({
       weatherRegions,
       suppressionRegions,
       reuseRT: entry.base,
@@ -3260,6 +4005,7 @@ export class SceneMaskManager {
     } else {
       return;
     }
+    clearPersistentUpperSurfaceObjectsCache();
     this._scheduleRefresh();
   }
 
@@ -3267,9 +4013,10 @@ export class SceneMaskManager {
    * Force an immediate, synchronous refresh of masks.
    *
    * @param {"particles"|"filters"|"all"} [kind="all"]
-   * @param {{ presyncedLiveLevelState?: boolean }} [options]
+   * @param {{ presyncedLiveLevelState?: boolean, retainPreservationView?: boolean }} [options]
    */
-  refreshSync(kind = "all", { presyncedLiveLevelState = false } = {}) {
+  refreshSync(kind = "all", { presyncedLiveLevelState = false, retainPreservationView = false } = {}) {
+    clearPersistentUpperSurfaceObjectsCache(kind === "particles" && presyncedLiveLevelState && retainPreservationView);
     try {
       this._scheduleRefresh?.cancel?.();
     } catch (err) {
@@ -3361,6 +4108,27 @@ export class SceneMaskManager {
     } finally {
       this._coverageRefreshContext = previous;
     }
+  }
+
+  /** Return whether the current synchronous update has prepared shared coverage. */
+  hasPreparedCoverageRefresh() {
+    return !!this._coverageRefreshContext?.key;
+  }
+
+  /** Return whether participating dynamic rings have advanced since shared token coverage was validated. */
+  hasAnimatedTokenCoverageChange() {
+    const previous = this._sharedCoverageTokenAnimationFrame;
+    const current = canvas?.app?.ticker?.lastTime;
+    return !!this._tokensRT && Number.isFinite(previous) && Number.isFinite(current) && previous !== current;
+  }
+
+  /** Return whether the current prepared screen-space update can validate advanced rings after synchronization. */
+  canDeferAnimatedTokenCoverageRefresh() {
+    return (
+      this._coverageRefreshContext?.presyncedCoreState === true &&
+      this.hasAnimatedTokenCoverageChange() &&
+      !this.usesWorldAtlasCoverage()
+    );
   }
 
   /**
@@ -3497,7 +4265,14 @@ export class SceneMaskManager {
    * @private
    */
   _cleanupArtifacts() {
+    this._screenTileView = null;
     this._sharedCoverageSourceMask = null;
+    this._sharedCoverageTokenContentKey = null;
+    this._sharedCoverageTokenAnimationFrame = null;
+    this._lastSharedCoverageTokenAnimationFrame = null;
+    this._sharedCoverageTileContentKey = null;
+    this._sharedCoverageParticleTilesContentKey = null;
+    this._sharedCoverageFilterTilesContentKey = null;
     this._cutoutContentStates?.clear();
     for (const key of [
       "_cutoutParticlesTokensRT",
@@ -3548,6 +4323,7 @@ export class SceneMaskManager {
 
     destroyRT("_baseParticlesRT");
     destroyRT("_baseFiltersRT");
+    _suppressionSurfaceContent.clear();
     clearPersistentUpperSurfaceObjectsCache();
     this._baseParticlesSoft = false;
     this._baseFiltersSoft = false;

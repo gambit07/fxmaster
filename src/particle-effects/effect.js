@@ -1,10 +1,13 @@
+import { fxmDeltaSeconds, fxmGetParticleAge, fxmForEachEmitterParticle } from "./runtime.js";
+export { fxmDeltaSeconds, fxmGetParticleAge, fxmNextParticle, fxmForEachEmitterParticle } from "./runtime.js";
+import { safeResolutionForCssArea } from "../utils/viewport.js";
+import { tokenIsVisible } from "../utils/token-helpers.js";
 /**
  * FXMasterParticleEffect (abstract)
  * ---------------------------------
  * Base class for particle effects in FXMaster.
  * - Defines common UI parameters and sensible defaults.
- * - Maps user options (scale, speed, direction, lifetime, tint, alpha) onto
- * PIXI emitter configs.
+ * - Maps user options (scale, speed, direction, lifetime, tint, alpha) onto PIXI emitter configurations.
  * - Provides helpers for pre-warming (play) and graceful teardown (fadeOut).
  * - Includes V1-V2 option converters for scene-dimension-aware values.
  */
@@ -15,76 +18,6 @@ import { logger } from "../logger.js";
 /** ------------------------------------------------------------------------- */
 /** Lateral Movement Helpers                                                  */
 /** ------------------------------------------------------------------------- */
-
-/**
- * Convert a PIXI.Ticker delta to seconds using `PIXI.Ticker.shared.deltaMS` for reliable detection.
- *
- * PIXI-particles expects seconds. Foundry and PIXI commonly provide `deltaTime` where `1.0` approximates one 60 fps frame regardless of the actual refresh rate, but some callers may pass raw seconds. The ticker millisecond timestamp is treated as authoritative when available, with heuristic fallback only when the ticker cannot be reached.
- *
- * @param {number} delta - Raw ticker delta value.
- * @returns {number} Elapsed time in seconds, falling back to `1 / 60` for invalid or non-positive inputs.
- */
-export function fxmDeltaSeconds(delta) {
-  if (typeof delta !== "number" || !Number.isFinite(delta) || delta <= 0) return 1 / 60;
-
-  const ms = PIXI?.Ticker?.shared?.deltaMS;
-  if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
-    return ms / 1000;
-  }
-
-  if (delta < 0.034) return delta;
-  if (delta < 5) return delta / 60;
-  return delta;
-}
-
-/**
- * Best-effort particle age access for respawn detection across PIXI-particles versions.
- * @param {any} p
- * @returns {number|undefined}
- */
-export function fxmGetParticleAge(p) {
-  return typeof p?.age === "number"
-    ? p.age
-    : typeof p?._age === "number"
-    ? p._age
-    : typeof p?.life === "number"
-    ? p.life
-    : typeof p?._life === "number"
-    ? p._life
-    : typeof p?.currentLife === "number"
-    ? p.currentLife
-    : typeof p?._currentLife === "number"
-    ? p._currentLife
-    : typeof p?.agePercent === "number"
-    ? p.agePercent
-    : undefined;
-}
-
-/**
- * Follow the linked-list `next` pointer across PIXI-particles versions.
- * @param {any} p
- * @returns {any|null}
- */
-export function fxmNextParticle(p) {
-  return p?.next ?? p?._next ?? p?.nextParticle ?? p?._nextParticle ?? p?.__next ?? null;
-}
-
-/**
- * Iterate active particles for an emitter with minimal allocations.
- * @param {PIXI.particles.Emitter} emitter
- * @param {(p:any)=>void} fn
- */
-export function fxmForEachEmitterParticle(emitter, fn) {
-  let p = emitter?._activeParticlesFirst;
-  if (p) {
-    const max = Math.min(emitter?.particleCount ?? emitter?.maxParticles ?? 10000, 20000);
-    for (let i = 0; p && i < max; i++) {
-      fn(p);
-      p = fxmNextParticle(p);
-    }
-    return;
-  }
-}
 
 /**
  * Lerp between angles in radians, taking the shortest wrap-around path.
@@ -184,19 +117,6 @@ function fxmTokenAvoidanceId(token) {
 }
 
 /**
- * Return whether a Token is a visible avoidance source.
- * @param {Token|object} token
- * @returns {boolean}
- */
-function fxmTokenAvoidanceVisible(token) {
-  if (!token || token.destroyed) return false;
-  if (token.document?.hidden) return false;
-  if (token.visible === false) return false;
-  if (token.alpha === 0) return false;
-  return true;
-}
-
-/**
  * Resolve token center in world/canvas coordinates.
  * @param {Token|object} token
  * @returns {{x:number,y:number}|null}
@@ -253,7 +173,7 @@ function fxmTokenAvoidanceFootprint(token) {
  * @returns {boolean}
  */
 export function fxmSteerParticleVelocity(particle, nx, ny, t, fallbackSpeed = 0) {
-  const velocity = particle?.config?.velocity ?? particle?.velocity ?? particle?._velocity;
+  const velocity = particle?.config?.velocity;
   if (!velocity || typeof velocity !== "object") return false;
 
   const vx = Number(velocity.x);
@@ -284,7 +204,7 @@ export function fxmSteerParticleVelocity(particle, nx, ny, t, fallbackSpeed = 0)
  * @returns {{x:number,y:number,speed:number}|null}
  */
 export function fxmParticleVelocityVector(particle) {
-  const velocity = particle?.config?.velocity ?? particle?.velocity ?? particle?._velocity;
+  const velocity = particle?.config?.velocity;
   if (!velocity || typeof velocity !== "object") return null;
   const vx = Number(velocity.x);
   const vy = Number(velocity.y);
@@ -899,9 +819,11 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
 
     const screenDirection = geometricDirectionToScreenDegrees(direction);
 
-    const spreadRaw = options?.spread?.value;
+    const spreadValue = Number(options.spread?.value);
     const spread =
-      directionalEnabled && Number.isFinite(Number(spreadRaw)) ? Math.min(20, Math.max(0, Number(spreadRaw))) : null;
+      directionalEnabled && Number.isFinite(spreadValue)
+        ? fxmClampNumber(spreadValue, 0, this.constructor.parameters.spread?.max ?? 20)
+        : null;
 
     config.behaviors
       .filter((b) => b.type === "rotation")
@@ -1099,12 +1021,13 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
    * @param {PIXI.Container} wrapper
    * @param {PIXI.particles.Emitter} emitter
    * @param {object} config
+   * @param {{renderer?: object, strictRenderer?: boolean}} [context] Renderer and lifecycle API selection.
    * @protected
    */
-  _fxmApplyDropShadowFilter(wrapper, emitter, config) {
-    const r = CONFIG.fxmaster.getParticleRenderer?.(this);
-    const DropShadowCtor = PIXI?.filters?.DropShadowFilter;
-    if (!r || !DropShadowCtor || !wrapper || !emitter) return;
+  _fxmApplyDropShadowFilter(wrapper, emitter, config, { renderer = null, strictRenderer = false } = {}) {
+    const r = renderer ?? CONFIG.fxmaster.getParticleRenderer?.(this);
+    const DropShadowCtor = strictRenderer ? PIXI.filters.DropShadowFilter : PIXI?.filters?.DropShadowFilter;
+    if (!r || (!strictRenderer && !DropShadowCtor) || !wrapper || !emitter) return;
 
     const BASE_OFFSET = { x: 50, y: -50 };
     const baseDistance = Math.hypot(BASE_OFFSET.x, BASE_OFFSET.y) || 50;
@@ -1147,15 +1070,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
 
     const clampShadowResolution = () => {
       try {
-        const gl = r.gl;
-        const maxTex = gl?.getParameter?.(gl.MAX_TEXTURE_SIZE) || 8192;
-
-        const wCSS = Math.max(1, screenRect.width | 0);
-        const hCSS = Math.max(1, screenRect.height | 0);
-        const maxDim = Math.max(wCSS, hCSS);
-
-        const baseRes = r.resolution || window.devicePixelRatio || 1;
-        const safeRes = Math.max(0.5, Math.min(baseRes, maxTex / maxDim));
+        const safeRes = safeResolutionForCssArea(screenRect.width, screenRect.height, r);
 
         if (!Number.isFinite(safeRes) || safeRes <= 0) {
           shadow.enabled = false;
@@ -1224,13 +1139,15 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
       updateScreenRect();
       clampShadowResolution();
     };
-    r.on?.("resize", onResize);
+    if (strictRenderer) r.on("resize", onResize);
+    else r.on?.("resize", onResize);
 
     const origDestroy = emitter.destroy?.bind(emitter);
     emitter.destroy = (...args) => {
       PIXI.Ticker.shared.remove(tick);
       try {
-        r.off?.("resize", onResize);
+        if (strictRenderer) r.off("resize", onResize);
+        else r.off?.("resize", onResize);
       } catch (err) {
         logger.debug("FXMaster:", err);
       }
@@ -1309,7 +1226,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     };
 
     emitter._fxmLateralMovementUpdate = (delta) => {
-      const dt = fxmDeltaSeconds(delta);
+      const dt = fxmDeltaSeconds(delta, emitter);
       if (!(dt > 0)) return;
 
       fxmForEachEmitterParticle(emitter, (p) => {
@@ -1461,7 +1378,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     const facesTangent = emitter?._fxmOrbitFacesTangent !== false && config?._fxmOrbitFacesTangent !== false;
 
     emitter._fxmOrbitMovementUpdate = (delta) => {
-      const dt = fxmDeltaSeconds(delta);
+      const dt = fxmDeltaSeconds(delta, emitter);
       if (!(dt > 0)) return;
 
       fxmForEachEmitterParticle(emitter, (particle) => {
@@ -1555,7 +1472,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     const fallback = Number.isFinite(fallbackDirection) ? fallbackDirection : 0;
 
     emitter._fxmSynchronizedDirectionUpdate = (delta, phase = "after") => {
-      const dtRaw = fxmDeltaSeconds(delta);
+      const dtRaw = fxmDeltaSeconds(delta, emitter);
       const dt = Math.min(0.06, Math.max(0, dtRaw));
       if (!(dt > 0)) return;
 
@@ -1727,7 +1644,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     emitter._fxmTokenAvoidanceState ??= new Map();
 
     emitter._fxmTokenAvoidanceUpdate = (delta) => {
-      const dtRaw = fxmDeltaSeconds(delta);
+      const dtRaw = fxmDeltaSeconds(delta, emitter);
       const dt = Math.min(0.05, Math.max(0, dtRaw));
       if (!(dt > 0)) return;
 
@@ -1744,7 +1661,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
       emitter._fxmTokenAvoidanceState = state;
 
       for (const token of tokens) {
-        if (!fxmTokenAvoidanceVisible(token)) continue;
+        if (!tokenIsVisible(token)) continue;
         const disposition = fxmTokenAvoidanceDisposition(token);
         if (!disposition || !selectedDispositions.has(disposition)) continue;
         const id = fxmTokenAvoidanceId(token);

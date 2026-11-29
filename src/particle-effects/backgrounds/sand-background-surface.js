@@ -27,7 +27,6 @@ uniform float uDriftScale;
 uniform float uRippleStrength;
 uniform float uMigrationDistance;
 uniform vec2 uWind;
-uniform mat3 uCssToWorld;
 uniform vec3 uColor;
 uniform sampler2D uTrailTexture;
 uniform sampler2D uTrailAgeTexture;
@@ -187,7 +186,7 @@ void main() {
     return;
   }
 
-  vec2 world = (uCssToWorld * vec3(vCssCoord, 1.0)).xy;
+  vec2 world = vCssCoord;
   float grid = max(1.0, uGridSize);
   vec2 p = world / grid;
 

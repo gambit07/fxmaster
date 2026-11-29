@@ -1,3 +1,11 @@
+import { getRenderedHoverFadeState, getRenderedOcclusionState } from "./native-render-state.js";
+import {
+  displayObjectHasVisiblePixels as _fxmDisplayObjectContributesVisiblePixels,
+  resolveLiveSurfaceDisplayObject as _fxmResolveLiveSurfaceDisplayObject,
+  getTokenCenterPoint as getTokenCenterPointForLevelSurfaceReveal,
+  getTokenCenterPoint as getLiveLevelSurfaceTokenCenter,
+  resolveTilePlaceable as resolveTilePlaceableFromLevelSurfaceCandidate,
+} from "./canvas-helpers.js";
 /**
  * FXMaster: Version Compatibility Helpers
  *
@@ -7,13 +15,12 @@
 import { ALL_LEVELS_SELECTION, packageId } from "../constants.js";
 import { logger } from "../logger.js";
 import { localTransformChainKey, textureContentKey } from "./render-state.js";
-import { applyRegionBehaviorsToOverheadLevels, disableGridMovementHighlighting } from "../settings-access.js";
+import { getCssViewportMetrics, snappedStageMatrix } from "./viewport.js";
+import { applyRegionBehaviorsToOverheadLevels } from "../settings-access.js";
 import {
   fxmCollectionValues,
   fxmGetPrimaryLevelTextureMeshes,
   fxmGetPrimaryTileMeshes,
-  fxmIsCanvasLevelTexture,
-  fxmPrimaryCanvasObjectIsLive,
   fxmGetDocumentElevationWindow,
   fxmGetDocumentLevelIds,
   fxmDocumentIncludedInLevel,
@@ -26,13 +33,12 @@ import {
   fxmGetSceneLevels as fxmGetSceneLevelsPublic,
   fxmGetSceneSurfaces,
   fxmReadDocumentSnapshotValue,
-  fxmLevelBottom,
+  fxmLevelBottom as _fxmLevelBottom,
   fxmLevelIsAbove,
-  fxmLevelTop,
+  fxmLevelTop as _fxmLevelTop,
   fxmResolveLevelIdsFromConfiguredSources,
   fxmCollectComparableSourcePaths,
   fxmLinkedPlaceableFromDisplayObject,
-  fxmGetPublicHoverFadeState,
   fxmSceneHasSurfaces,
 } from "./foundry-public.js";
 
@@ -179,100 +185,8 @@ export function dispatchCanvasPointerMoveNow() {
   }
 }
 
-let tileRefreshStateGuardInstalled = false;
-
-/**
- * Install a defensive Tile state-refresh guard for transient canvas startup and teardown windows.
- * @returns {boolean}
- */
+/** Legacy initialization entry point retained for extension compatibility. */
 export function installTileRefreshStateGuard() {
-  if (tileRefreshStateGuardInstalled) return true;
-  const TileClass = globalThis.CONFIG?.Tile?.objectClass;
-  const proto = TileClass?.prototype;
-  const original = proto?._refreshState;
-  if (typeof original !== "function") return false;
-  if (original.__fxmasterTileRefreshStateGuard === true) {
-    tileRefreshStateGuardInstalled = true;
-    return true;
-  }
-
-  const guardedRefreshState = function fxmasterTileRefreshStateGuard(...args) {
-    const layer = this?.layer ?? null;
-    const stateDisplay = "controls" in this ? this.controls : this.frame;
-    const invalidLayer = !layer || layer.destroyed;
-    const invalidState = !stateDisplay || !this?.document;
-    if (invalidLayer || invalidState || this?.destroyed) {
-      if (!this?.destroyed && typeof globalThis.requestAnimationFrame === "function") {
-        globalThis.requestAnimationFrame(() => {
-          try {
-            const retryLayer = this?.layer ?? null;
-            const retryStateDisplay = "controls" in this ? this.controls : this.frame;
-            if (!this?.destroyed && retryLayer && !retryLayer.destroyed && retryStateDisplay && this?.document) {
-              this.renderFlags?.set?.({ refreshState: true });
-            }
-          } catch (err) {
-            logger.debug("FXMaster:", err);
-          }
-        });
-      }
-      return undefined;
-    }
-    return original.apply(this, args);
-  };
-
-  guardedRefreshState.__fxmasterTileRefreshStateGuard = true;
-  guardedRefreshState.__fxmasterOriginalRefreshState = original;
-  proto._refreshState = guardedRefreshState;
-  tileRefreshStateGuardInstalled = true;
-  return true;
-}
-
-let tokenRulerGridHighlightGuardClass = null;
-
-/**
- * Clear active token movement grid-space highlights.
- *
- * @returns {void}
- */
-export function clearTokenRulerGridHighlights() {
-  const grid = globalThis.canvas?.interface?.grid ?? null;
-  if (!grid) return;
-
-  for (const name of Object.keys(grid.highlightLayers ?? {})) {
-    if (!String(name).startsWith("TokenRuler.")) continue;
-    try {
-      grid.clearHighlightLayer?.(name);
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-  }
-}
-
-/**
- * Install the token movement grid-highlight visibility guard.
- *
- * @returns {boolean}
- */
-export function installTokenRulerGridHighlightGuard() {
-  const RulerClass = globalThis.CONFIG?.Token?.rulerClass ?? null;
-  const proto = RulerClass?.prototype ?? null;
-  const original = proto?._getGridHighlightStyle;
-  if (typeof original !== "function") return false;
-  if (tokenRulerGridHighlightGuardClass === RulerClass && original.__fxmasterGridHighlightGuard === true) return true;
-  if (original.__fxmasterGridHighlightGuard === true) {
-    tokenRulerGridHighlightGuardClass = RulerClass;
-    return true;
-  }
-
-  const guardedStyle = function fxmasterTokenRulerGridHighlightStyle(...args) {
-    if (disableGridMovementHighlighting()) return { alpha: 0 };
-    return original.apply(this, args);
-  };
-
-  guardedStyle.__fxmasterGridHighlightGuard = true;
-  guardedStyle.__fxmasterOriginalGridHighlightStyle = original;
-  proto._getGridHighlightStyle = guardedStyle;
-  tokenRulerGridHighlightGuardClass = RulerClass;
   return true;
 }
 
@@ -384,30 +298,6 @@ export function getCanvasLevel() {
 }
 
 /**
- * Return a normalized bottom elevation for a native Scene Level.
- *
- * @param {foundry.documents.Level|null|undefined} level
- * @returns {number}
- * @private
- */
-function _fxmLevelBottom(level) {
-  const value = fxmLevelBottom(level);
-  return Number.isFinite(value) ? value : Number(level?.elevation?.bottom ?? level?.bottom ?? Number.NaN);
-}
-
-/**
- * Return a normalized top elevation for a native Scene Level.
- *
- * @param {foundry.documents.Level|null|undefined} level
- * @returns {number}
- * @private
- */
-function _fxmLevelTop(level) {
-  const value = fxmLevelTop(level);
-  return Number.isFinite(value) ? value : Number(level?.elevation?.top ?? level?.top ?? Number.NaN);
-}
-
-/**
  * Return whether one native Scene Level sits above another.
  *
  * @param {foundry.documents.Level|null|undefined} candidate
@@ -428,45 +318,6 @@ function _fxmLevelIsAbove(candidate, target) {
   if (Number.isFinite(candidateTop) && Number.isFinite(targetTop)) return candidateTop > targetTop + 1e-4;
 
   return false;
-}
-
-/**
- * Return whether a display object currently contributes visible pixels.
- *
- * @param {PIXI.DisplayObject|null|undefined} object
- * @returns {boolean}
- * @private
- */
-function _fxmDisplayObjectContributesVisiblePixels(object) {
-  if (!fxmPrimaryCanvasObjectIsLive(object)) return false;
-  if (object.visible === false || object.renderable === false) return false;
-  const alpha = Number(object.worldAlpha ?? object.alpha ?? 1);
-  return !(Number.isFinite(alpha) && alpha <= 0.001);
-}
-
-/**
- * Prefer the live placeable-backed display object for a native Level surface.
- *
- * @param {PIXI.DisplayObject|null|undefined} primaryObject
- * @param {object|null|undefined} linkedObject
- * @returns {PIXI.DisplayObject|null}
- * @private
- */
-function _fxmResolveLiveSurfaceDisplayObject(primaryObject, linkedObject) {
-  if (fxmIsCanvasLevelTexture(primaryObject)) {
-    return fxmPrimaryCanvasObjectIsLive(primaryObject) ? primaryObject : null;
-  }
-
-  for (const object of [
-    linkedObject?.mesh ?? null,
-    linkedObject?.primaryMesh ?? null,
-    linkedObject?.sprite ?? null,
-    primaryObject ?? null,
-    linkedObject ?? null,
-  ]) {
-    if (fxmPrimaryCanvasObjectIsLive(object)) return object;
-  }
-  return null;
 }
 
 /**
@@ -1122,22 +973,80 @@ export function getDocumentAssignedLevelIds(document, scene = canvas?.scene ?? n
   return ids.size ? ids : null;
 }
 
+const LEVEL_INFERENCE_CACHE_ENTRY = Symbol("levelInferenceCacheEntry");
+
 /**
  * Infer the visible Level document for a given embedded document elevation.
  *
+ * Equivalent Level sets share results only within the supplied synchronous surface scan. Instance overrides and nonstandard assignment collections retain the ordinary resolver path.
+ *
  * @param {foundry.abstract.Document|null|undefined} document
  * @param {number} elevation
+ * @param {object|null} [inferenceCache]
  * @returns {foundry.documents.Level|null}
  */
-export function inferVisibleLevelForDocument(document, elevation) {
+export function inferVisibleLevelForDocument(document, elevation, inferenceCache = null) {
   const infer = canvas?.inferLevelFromElevation;
   const levelElevation = Number(elevation ?? document?.elevation ?? document?.parent?.elevation ?? Number.NaN);
   if (typeof infer !== "function" || !Number.isFinite(levelElevation)) return null;
 
-  const levels = getDocumentLevelsSet(document);
+  let entry = null;
+  const elevationKey = Object.is(levelElevation, -0) ? "-0" : levelElevation;
+  if (
+    inferenceCache &&
+    canvas?.level &&
+    !Object.prototype.hasOwnProperty.call(canvas, "inferLevelFromElevation") &&
+    Object.getPrototypeOf(canvas)?.inferLevelFromElevation === infer
+  ) {
+    const doc = document?.document ?? document ?? null;
+    const raw = doc?.levels ?? document?.levels ?? null;
+    if (
+      raw instanceof Set &&
+      raw.size > 0 &&
+      Object.getPrototypeOf(raw) === Set.prototype &&
+      raw[Symbol.iterator] === Set.prototype[Symbol.iterator]
+    ) {
+      if (
+        inferenceCache.canvas !== canvas ||
+        inferenceCache.scene !== canvas.scene ||
+        inferenceCache.level !== canvas.level ||
+        inferenceCache.infer !== infer ||
+        !inferenceCache.entries
+      ) {
+        Object.assign(inferenceCache, {
+          canvas,
+          scene: canvas.scene,
+          level: canvas.level,
+          infer,
+          entries: new Map(),
+        });
+      }
+      let node = inferenceCache.entries;
+      for (const levelId of raw) {
+        if (typeof levelId !== "string" || !levelId) {
+          node = null;
+          break;
+        }
+        let next = node.get(levelId);
+        if (!next) node.set(levelId, (next = new Map()));
+        node = next;
+      }
+      if (node) {
+        entry = node.get(LEVEL_INFERENCE_CACHE_ENTRY);
+        if (!entry) {
+          entry = { levels: new Set(raw), results: new Map() };
+          node.set(LEVEL_INFERENCE_CACHE_ENTRY, entry);
+        }
+        if (entry.results.has(elevationKey)) return entry.results.get(elevationKey);
+      }
+    }
+  }
+  const levels = entry ? new Set(entry.levels) : getDocumentLevelsSet(document);
   const options = levels?.size ? { levels } : undefined;
   try {
-    return infer.call(canvas, levelElevation, options) ?? null;
+    const result = infer.call(canvas, levelElevation, options) ?? null;
+    if (entry && result) entry.results.set(elevationKey, result);
+    return result;
   } catch {
     return null;
   }
@@ -1458,75 +1367,10 @@ function sameSurfaceElevation(a, b) {
  * @returns {number}
  */
 export function getCanvasPrimaryHoverFadeElevation() {
-  const primary = canvas?.primary ?? null;
-  if (!primary) return Number.NaN;
-
-  const releaseGeneration = Number(globalThis.game?.release?.generation ?? 0);
-  if (releaseGeneration >= 14) {
-    const base = Number(
-      canvas?.level?.elevation?.base ?? canvas?.level?.elevation?.bottom ?? canvas?.level?.bottom ?? 0,
-    );
-    return Number.isFinite(base) ? base : Number.NaN;
-  }
-
-  const hoverFade = fxmGetPublicHoverFadeState(primary);
-  const hoverFadeLevel = primary.hoverFadeLevel ?? primary.hoverFade?.level ?? null;
-  const candidates = [
-    primary.hoverFadeElevation,
-    hoverFade?.elevation,
-    primary.hoverFade?.elevation,
-    primary.hoverFadeState?.elevation,
-    hoverFadeLevel?.elevation?.bottom,
-    hoverFadeLevel?.bottom,
-  ];
-
-  for (const candidate of candidates) {
-    const value = Number(candidate);
-    if (Number.isFinite(value)) return value;
-  }
-
-  return Number.NaN;
-}
-
-/**
- * Return the token center point used for live surface reveal checks.
- *
- * @param {Token|null|undefined} token
- * @returns {PIXI.Point|{x:number, y:number}|null}
- * @private
- */
-function getTokenCenterPointForLevelSurfaceReveal(token) {
-  const boundsCenter = token?.bounds?.center ?? null;
-  if (Number.isFinite(boundsCenter?.x) && Number.isFinite(boundsCenter?.y)) return boundsCenter;
-
-  const tokenCenter = token?.center ?? null;
-  if (Number.isFinite(tokenCenter?.x) && Number.isFinite(tokenCenter?.y)) return tokenCenter;
-
-  return null;
-}
-
-/**
- * Resolve a Tile placeable from a live primary-canvas surface candidate.
- *
- * @param {unknown} candidate
- * @returns {Tile|null}
- * @private
- */
-function resolveTilePlaceableFromLevelSurfaceCandidate(candidate) {
-  if (!candidate) return null;
-
-  if (candidate?.constructor?.name === "Tile") return candidate;
-
-  const linked = fxmLinkedPlaceableFromDisplayObject(candidate);
-  if (linked?.constructor?.name === "Tile") return linked;
-
-  const directDocName = candidate?.constructor?.documentName ?? candidate?.documentName ?? null;
-  if (directDocName === "Tile") return candidate;
-
-  const linkedDocName = linked?.constructor?.documentName ?? linked?.documentName ?? null;
-  if (linkedDocName === "Tile") return linked;
-
-  return null;
+  const board = globalThis.canvas;
+  const generation = Number(globalThis.game?.release?.generation);
+  const value = generation === 14 ? board?.level?.elevation?.base : board?.primary?.hoverFadeElevation;
+  return typeof value === "number" && Number.isFinite(value) ? value : Number.NaN;
 }
 
 /**
@@ -1580,33 +1424,91 @@ function liveSurfaceContainsPoint(mesh, point, { useTextureThreshold = false } =
  *
  * @param {PIXI.DisplayObject|null|undefined} mesh
  * @param {{ useTextureThreshold?: boolean, inset?: number, requiredHits?: number }} [options]
+ * @param {object|null} [revealContext]
  * @returns {boolean}
  * @private
  */
 function liveSurfaceContainsRevealMousePoint(
   mesh,
   { useTextureThreshold = false, inset = 2.5, requiredHits = 3 } = {},
+  revealContext = null,
 ) {
   if (!mesh || mesh.destroyed || mesh.visible === false || mesh.renderable === false) return false;
 
-  const mousePosition = canvas?.mousePosition ?? null;
+  const mousePosition = revealContext ? revealContext.mousePosition : canvas?.mousePosition ?? null;
   if (!mousePosition) return false;
+  if (requiredHits > 0 && nativeSurfaceCrossMissesCanvasBounds(mesh, mousePosition, inset)) return false;
 
-  const samplePoints = [
-    mousePosition,
-    { x: mousePosition.x + inset, y: mousePosition.y },
-    { x: mousePosition.x - inset, y: mousePosition.y },
-    { x: mousePosition.x, y: mousePosition.y + inset },
-    { x: mousePosition.x, y: mousePosition.y - inset },
-  ];
+  let samplePoints = revealContext?.sampleInset === inset ? revealContext.samplePoints : null;
+  if (!samplePoints) {
+    samplePoints = [
+      mousePosition,
+      { x: mousePosition.x + inset, y: mousePosition.y },
+      { x: mousePosition.x - inset, y: mousePosition.y },
+      { x: mousePosition.x, y: mousePosition.y + inset },
+      { x: mousePosition.x, y: mousePosition.y - inset },
+    ];
+    if (revealContext) {
+      revealContext.sampleInset = inset;
+      revealContext.samplePoints = samplePoints;
+    }
+  }
 
   let hits = 0;
+  const pointOptions = revealContext
+    ? revealContext.pointOptions[useTextureThreshold ? 1 : 0]
+    : { useTextureThreshold };
   for (const point of samplePoints) {
-    if (!liveSurfaceContainsPoint(mesh, point, { useTextureThreshold })) continue;
+    if (!liveSurfaceContainsPoint(mesh, point, pointOptions)) continue;
     hits += 1;
   }
 
   return hits >= requiredHits;
+}
+
+/**
+ * Reject hover samples outside the canvas bounds used by the native surface hit test.
+ *
+ * @param {PIXI.DisplayObject} mesh
+ * @param {{x:number,y:number}} point
+ * @param {number} inset
+ * @returns {boolean}
+ * @private
+ */
+function nativeSurfaceCrossMissesCanvasBounds(mesh, point, inset) {
+  const PrimarySpriteMesh = globalThis.foundry?.canvas?.primary?.PrimarySpriteMesh;
+  if (
+    typeof PrimarySpriteMesh !== "function" ||
+    !(mesh instanceof PrimarySpriteMesh) ||
+    mesh.containsCanvasPoint !== PrimarySpriteMesh.prototype.containsCanvasPoint ||
+    !Number.isFinite(point.x) ||
+    !Number.isFinite(point.y) ||
+    !Number.isFinite(inset) ||
+    inset < 0
+  )
+    return false;
+  try {
+    const bounds = mesh.canvasBounds;
+    if (
+      !bounds ||
+      !Number.isFinite(bounds.x) ||
+      !Number.isFinite(bounds.y) ||
+      !Number.isFinite(bounds.width) ||
+      !Number.isFinite(bounds.height) ||
+      bounds.width < 0 ||
+      bounds.height < 0
+    )
+      return false;
+    return (
+      point.x + inset < bounds.x ||
+      point.x - inset > bounds.x + bounds.width ||
+      point.y + inset < bounds.y ||
+      point.y - inset > bounds.y + bounds.height
+    );
+  } catch (err) {
+    logger.debug("FXMaster:", err);
+    return false;
+  }
 }
 
 /**
@@ -1616,13 +1518,14 @@ function liveSurfaceContainsRevealMousePoint(
  *
  * @param {PIXI.DisplayObject|null|undefined} mesh
  * @param {{ inset?: number }} [options]
+ * @param {object|null} [revealContext]
  * @returns {boolean}
  * @private
  */
-function liveSurfaceBoundsContainMousePoint(mesh, { inset = 2.5 } = {}) {
+function liveSurfaceBoundsContainMousePoint(mesh, { inset = 2.5 } = {}, revealContext = null) {
   if (!mesh || mesh.destroyed || mesh.visible === false || mesh.renderable === false) return false;
 
-  const mousePosition = canvas?.mousePosition ?? null;
+  const mousePosition = revealContext ? revealContext.mousePosition : canvas?.mousePosition ?? null;
   if (!mousePosition) return false;
 
   try {
@@ -1645,15 +1548,39 @@ function liveSurfaceBoundsContainMousePoint(mesh, { inset = 2.5 } = {}) {
  *
  * @param {PIXI.DisplayObject|null|undefined} mesh
  * @param {{ tileObject?: Tile|null, elevation?: number }} [options]
+ * @param {object|null} [revealContext]
  * @returns {boolean}
  * @private
  */
-function liveSurfaceIsExplicitlyRevealedByControlledToken(mesh, { tileObject = null, elevation = Number.NaN } = {}) {
+function liveSurfaceIsExplicitlyRevealedByControlledToken(
+  mesh,
+  { tileObject = null, elevation = Number.NaN } = {},
+  revealContext = null,
+) {
   if (!mesh || mesh.destroyed || mesh.visible === false || mesh.renderable === false) return false;
 
   const surfaceElevation = Number.isFinite(Number(elevation))
     ? Number(elevation)
     : Number(mesh?.elevation ?? tileObject?.document?.elevation ?? tileObject?.elevation ?? Number.NaN);
+
+  if (revealContext) {
+    for (const sample of getLiveSurfaceRevealTokenSamples(revealContext)) {
+      if (!sample.prepared) {
+        sample.prepared = true;
+        const token = sample.token;
+        if (!token || token.destroyed || token?.document?.hidden) continue;
+        sample.center = getTokenCenterPointForLevelSurfaceReveal(token);
+        if (!sample.center) continue;
+        sample.elevation = Number(token?.elevation ?? token?.document?.elevation ?? Number.NaN);
+      }
+      if (!sample.center) continue;
+      if (Number.isFinite(surfaceElevation) && Number.isFinite(sample.elevation)) {
+        if (surfaceElevation < sample.elevation || sameSurfaceElevation(surfaceElevation, sample.elevation)) continue;
+      }
+      if (liveSurfaceContainsPoint(mesh, sample.center, revealContext.pointOptions[tileObject ? 1 : 0])) return true;
+    }
+    return false;
+  }
 
   for (const token of canvas?.tokens?.controlled ?? []) {
     if (!token || token.destroyed || token?.document?.hidden) continue;
@@ -1674,36 +1601,38 @@ function liveSurfaceIsExplicitlyRevealedByControlledToken(mesh, { tileObject = n
 }
 
 /**
- * Inspect whether a live native-Level surface should currently be treated as revealed.
- *
- * Hover-revealed surfaces need to stop participating in suppression-preservation even before every live PIXI alpha or shader uniform has fully settled. This helper combines direct fade state with geometric hover and controlled-token reveal checks.
+ * Inspect current surface reveal state from live fade, geometric hover and controlled-token inputs.
  *
  * @param {PIXI.DisplayObject|null|undefined} surface
  * @param {{ mesh?: PIXI.DisplayObject|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} [options]
  * @returns {{ revealed: boolean, hovered: boolean, explicit: boolean, faded: boolean, fading: boolean, occluded: boolean, fadeOcclusion: number, alpha: number }}
  */
-export function getCanvasLiveLevelSurfaceRevealState(
+export function getCanvasLiveLevelSurfaceRevealState(surface, options = {}) {
+  return inspectLiveSurfaceRevealState(surface, options);
+}
+
+/**
+ * Inspect current fade, hover and controlled-token reveal inputs for a surface.
+ *
+ * @param {PIXI.DisplayObject|null|undefined} surface
+ * @param {object} [options]
+ * @param {object|null} [revealContext]
+ * @returns {object}
+ * @private
+ */
+function inspectLiveSurfaceRevealState(
   surface,
   { mesh = null, object = null, document = null, level = null, elevation = Number.NaN } = {},
+  revealContext = null,
 ) {
   const liveMesh = mesh ?? surface?.mesh ?? surface ?? null;
   if (!liveMesh || liveMesh.destroyed) {
-    return {
-      revealed: false,
-      hovered: false,
-      explicit: false,
-      faded: false,
-      fading: false,
-      occluded: false,
-      fadeOcclusion: 0,
-      alpha: 0,
-    };
+    return writeLiveSurfaceRevealState(revealContext?.revealState, false, false, false, false, false, false, 0, 0);
   }
 
   const tileObject = object ?? resolveTilePlaceableFromLevelSurfaceCandidate(liveMesh);
   const tileMesh = tileObject?.mesh ?? null;
-  const testMeshes = [liveMesh];
-  if (tileMesh && tileMesh !== liveMesh && !tileMesh.destroyed) testMeshes.push(tileMesh);
+  const secondaryMesh = tileMesh && tileMesh !== liveMesh && !tileMesh.destroyed ? tileMesh : null;
 
   const surfaceElevation = Number.isFinite(Number(elevation))
     ? Number(elevation)
@@ -1711,7 +1640,6 @@ export function getCanvasLiveLevelSurfaceRevealState(
         liveMesh?.elevation ??
           tileMesh?.elevation ??
           level?.elevation?.bottom ??
-          level?.bottom ??
           document?.elevation?.bottom ??
           document?.elevation ??
           tileObject?.document?.elevation?.bottom ??
@@ -1719,17 +1647,13 @@ export function getCanvasLiveLevelSurfaceRevealState(
           tileObject?.elevation ??
           Number.NaN,
       );
-  const hoverFadeState =
-    testMeshes.map((candidate) => fxmGetPublicHoverFadeState(candidate)).find((state) => !!state) ??
-    tileObject?.hoverFadeState ??
-    null;
-  const fadeOcclusion = Number(
-    liveMesh?.fadeOcclusion ??
-      liveMesh?.shader?.uniforms?.fadeOcclusion ??
-      tileMesh?.fadeOcclusion ??
-      tileMesh?.shader?.uniforms?.fadeOcclusion ??
-      hoverFadeState?.occlusion ??
-      0,
+  const primaryHoverFade = getRenderedHoverFadeState(liveMesh);
+  const secondaryHoverFade = secondaryMesh ? getRenderedHoverFadeState(secondaryMesh) : null;
+  const hoverFadeState = primaryHoverFade ?? secondaryHoverFade;
+  const fadeOcclusion = Math.max(
+    getRenderedOcclusionState(liveMesh)?.fade ?? 0,
+    getRenderedOcclusionState(tileMesh)?.fade ?? 0,
+    hoverFadeState?.occlusion ?? 0,
   );
   const alpha = Number(
     liveMesh?.worldAlpha ??
@@ -1740,33 +1664,46 @@ export function getCanvasLiveLevelSurfaceRevealState(
       tileObject?.document?.alpha ??
       1,
   );
-  const hoverFadeElevation = getCanvasPrimaryHoverFadeElevation();
+  const hoverFadeElevation = revealContext ? revealContext.hoverFadeElevation : getCanvasPrimaryHoverFadeElevation();
   const allowMouseHoverReveal = liveLevelSurfaceAllowsMouseHoverReveal(
     tileObject ?? object ?? null,
     document ?? tileObject?.document ?? null,
     hoverFadeState,
   );
+  const useTextureThreshold = liveMesh === tileMesh || !!tileObject;
+  const mouseOptions = revealContext
+    ? revealContext.pointOptions[useTextureThreshold ? 1 : 0]
+    : { useTextureThreshold };
+  const boundsOptions = revealContext?.boundsOptions;
   const hoveredByHitTest =
     allowMouseHoverReveal &&
-    testMeshes.some((candidate) =>
-      liveSurfaceContainsRevealMousePoint(candidate, { useTextureThreshold: candidate === tileMesh || !!tileObject }),
-    );
+    (liveSurfaceContainsRevealMousePoint(liveMesh, mouseOptions, revealContext) ||
+      (!!secondaryMesh && liveSurfaceContainsRevealMousePoint(secondaryMesh, mouseOptions, revealContext)));
   const hoveredByElevation =
     Number.isFinite(hoverFadeElevation) &&
     Number.isFinite(surfaceElevation) &&
     sameSurfaceElevation(surfaceElevation, hoverFadeElevation) &&
     (hoverFadeState?.hovered === true || !!tileObject) &&
-    testMeshes.some((candidate) => liveSurfaceBoundsContainMousePoint(candidate));
+    (liveSurfaceBoundsContainMousePoint(liveMesh, boundsOptions, revealContext) ||
+      (!!secondaryMesh && liveSurfaceBoundsContainMousePoint(secondaryMesh, boundsOptions, revealContext)));
   const hoveredByState =
-    hoverFadeState?.hovered === true && testMeshes.some((candidate) => liveSurfaceBoundsContainMousePoint(candidate));
+    hoverFadeState?.hovered === true &&
+    (liveSurfaceBoundsContainMousePoint(liveMesh, boundsOptions, revealContext) ||
+      (!!secondaryMesh && liveSurfaceBoundsContainMousePoint(secondaryMesh, boundsOptions, revealContext)));
   const hovered = hoveredByHitTest || hoveredByElevation || hoveredByState;
-  const explicit = testMeshes.some((candidate) =>
-    liveSurfaceIsExplicitlyRevealedByControlledToken(candidate, { tileObject, elevation: surfaceElevation }),
-  );
+  const tokenOptions = revealContext?.tokenOptions ?? { tileObject, elevation: surfaceElevation };
+  if (revealContext) {
+    tokenOptions.tileObject = tileObject;
+    tokenOptions.elevation = surfaceElevation;
+  }
+  const explicit =
+    liveSurfaceIsExplicitlyRevealedByControlledToken(liveMesh, tokenOptions, revealContext) ||
+    (!!secondaryMesh && liveSurfaceIsExplicitlyRevealedByControlledToken(secondaryMesh, tokenOptions, revealContext));
   const faded = hoverFadeState?.faded === true;
   const fading = hoverFadeState?.fading === true;
   const occluded =
-    testMeshes.some((candidate) => candidate?.occluded === true) ||
+    liveMesh?.occluded === true ||
+    secondaryMesh?.occluded === true ||
     tileObject?.occluded === true ||
     object?.occluded === true ||
     document?.occluded === true ||
@@ -1774,16 +1711,94 @@ export function getCanvasLiveLevelSurfaceRevealState(
   const revealed =
     hovered || explicit || faded || occluded || (Number.isFinite(fadeOcclusion) && fadeOcclusion > 0.001);
 
-  return {
+  return writeLiveSurfaceRevealState(
+    revealContext?.revealState,
     revealed,
     hovered,
     explicit,
     faded,
     fading,
     occluded,
-    fadeOcclusion: Number.isFinite(fadeOcclusion) ? fadeOcclusion : 0,
-    alpha: Number.isFinite(alpha) ? alpha : 1,
+    Number.isFinite(fadeOcclusion) ? fadeOcclusion : 0,
+    Number.isFinite(alpha) ? alpha : 1,
+  );
+}
+
+/**
+ * Fill a scan-local reveal result or return an independent public result.
+ *
+ * @param {object|null|undefined} result
+ * @param {boolean} revealed
+ * @param {boolean} hovered
+ * @param {boolean} explicit
+ * @param {boolean} faded
+ * @param {boolean} fading
+ * @param {boolean} occluded
+ * @param {number} fadeOcclusion
+ * @param {number} alpha
+ * @returns {object}
+ * @private
+ */
+function writeLiveSurfaceRevealState(
+  result,
+  revealed,
+  hovered,
+  explicit,
+  faded,
+  fading,
+  occluded,
+  fadeOcclusion,
+  alpha,
+) {
+  if (!result) return { revealed, hovered, explicit, faded, fading, occluded, fadeOcclusion, alpha };
+  result.revealed = revealed;
+  result.hovered = hovered;
+  result.explicit = explicit;
+  result.faded = faded;
+  result.fading = fading;
+  result.occluded = occluded;
+  result.fadeOcclusion = fadeOcclusion;
+  result.alpha = alpha;
+  return result;
+}
+
+/**
+ * Share pointer and token inputs during one synchronous surface inspection.
+ *
+ * @param {number} hoverFadeElevation
+ * @returns {object}
+ * @private
+ */
+function createLiveSurfaceRevealContext(hoverFadeElevation) {
+  return {
+    hoverFadeElevation,
+    mousePosition: canvas?.mousePosition ?? null,
+    sampleInset: Number.NaN,
+    samplePoints: null,
+    controlledTokens: null,
+    boundsOptions: {},
+    pointOptions: [{ useTextureThreshold: false }, { useTextureThreshold: true }],
+    surfaceOptions: { mesh: null, object: null, document: null, level: null, elevation: Number.NaN },
+    tokenOptions: { tileObject: null, elevation: Number.NaN },
+    revealState: {},
   };
+}
+
+/**
+ * Retain controlled-token records for lazy sampling during one synchronous inspection.
+ *
+ * @param {object} revealContext
+ * @returns {Array<{token:object,center:object|null,elevation:number,prepared:boolean}>}
+ * @private
+ */
+function getLiveSurfaceRevealTokenSamples(revealContext) {
+  if (revealContext.controlledTokens) return revealContext.controlledTokens;
+  const samples = [];
+  for (const token of canvas?.tokens?.controlled ?? []) {
+    samples.push({ token, center: null, elevation: Number.NaN, prepared: false });
+  }
+  revealContext.controlledTokens = samples;
+  return samples;
 }
 
 /**
@@ -1867,18 +1882,23 @@ export function syncCanvasLiveLevelSurfaceState({ presyncedCoreState = false } =
   });
 
   try {
-    if (!activeCanvas?.ready || !activeCanvas?.scene || !activeCanvas?.primary) return unavailable();
+    if (!activeCanvas?.ready || !activeCanvas?.scene || !activeCanvas?.primary || activeCanvas.primary.destroyed)
+      return unavailable();
 
     if (!presyncedCoreState) {
       const tileLayer = activeCanvas?.tiles ?? null;
       if (!activeCanvas?.perception || !tileLayer || tileLayer.destroyed) return unavailable();
 
-      for (const tile of fxmCollectionValues(tileLayer.placeables ?? [])) {
-        if (!tile || tile.destroyed) continue;
-        const ownerLayer = tile.layer ?? null;
-        if (!ownerLayer || ownerLayer.destroyed || ownerLayer !== tileLayer) return unavailable();
-        if (!tile.document || tile.document.parent !== activeCanvas.scene) return unavailable();
-      }
+      const generation = Number(globalThis.game?.release?.generation);
+      if (generation !== 13 && generation !== 14) return unavailable();
+      const ready = (tile) => {
+        if (!tile || tile.destroyed) return true;
+        const layer = tile.layer;
+        if (layer !== tileLayer || layer.destroyed || tile.document?.parent !== activeCanvas.scene) return false;
+        return generation === 14 ? !!tile.controls?.handles : !!(tile.frame?.border && tile.frame?.handle);
+      };
+      for (const tile of tileLayer.placeables) if (!ready(tile)) return unavailable();
+      for (const tile of tileLayer.preview?.children ?? []) if (!ready(tile)) return unavailable();
 
       activeCanvas.perception.applyRenderFlags?.();
       activeCanvas.primary.update?.();
@@ -1938,7 +1958,6 @@ export function syncCanvasNativeWeatherOcclusionState({ presyncedCoreState = fal
     const depthMask = activeCanvas?.masks?.depth ?? null;
     const renderer = activeCanvas?.app?.renderer ?? null;
     if (forceDirty && depthMask && "renderDirty" in depthMask) depthMask.renderDirty = true;
-    depthMask?._update?.();
     if (depthMask?.renderDirty && renderer && typeof depthMask.render === "function") {
       if (!fxmCanBindRenderTexture(depthMask.renderTexture)) return unavailable();
       if (!fxmPrepareManualCachedContainerRender(renderer)) return unavailable();
@@ -1971,22 +1990,6 @@ function resolveLiveLevelSurfaceMembers({ mesh = null, object = null } = {}) {
   const linkedMesh = linkedObject?.mesh ?? linkedObject?.primaryMesh ?? linkedObject?.sprite ?? null;
   const displayObject = linkedMesh ?? mesh ?? linkedObject ?? null;
   return { mesh: displayObject, linkedObject };
-}
-
-/**
- * Return the center point used for live controlled-token reveal checks.
- *
- * @param {Token|null|undefined} token
- * @returns {{x:number,y:number}|PIXI.Point|null}
- * @private
- */
-function getLiveLevelSurfaceTokenCenter(token) {
-  const boundsCenter = token?.bounds?.center ?? null;
-  if (Number.isFinite(boundsCenter?.x) && Number.isFinite(boundsCenter?.y)) return boundsCenter;
-
-  const tokenCenter = token?.center ?? null;
-  if (Number.isFinite(tokenCenter?.x) && Number.isFinite(tokenCenter?.y)) return tokenCenter;
-  return null;
 }
 
 /**
@@ -2057,7 +2060,7 @@ function liveLevelSurfaceContainsRevealMousePoint(
  * @private
  */
 function getLiveLevelSurfaceHoverFadeState(mesh, linkedObject) {
-  return fxmGetPublicHoverFadeState(mesh, linkedObject, linkedObject?.mesh);
+  return getRenderedHoverFadeState(mesh, linkedObject, linkedObject?.mesh);
 }
 
 /**
@@ -2069,15 +2072,10 @@ function getLiveLevelSurfaceHoverFadeState(mesh, linkedObject) {
  * @private
  */
 function getLiveLevelSurfaceFadeOcclusion(mesh, linkedObject) {
-  const hoverFadeState = getLiveLevelSurfaceHoverFadeState(mesh, linkedObject);
-  return Number(
-    mesh?.fadeOcclusion ??
-      mesh?.shader?.uniforms?.fadeOcclusion ??
-      linkedObject?.mesh?.fadeOcclusion ??
-      linkedObject?.mesh?.shader?.uniforms?.fadeOcclusion ??
-      linkedObject?.fadeOcclusion ??
-      hoverFadeState?.occlusion ??
-      0,
+  return Math.max(
+    getRenderedOcclusionState(mesh)?.fade ?? 0,
+    getRenderedOcclusionState(linkedObject?.mesh)?.fade ?? 0,
+    getLiveLevelSurfaceHoverFadeState(mesh, linkedObject)?.occlusion ?? 0,
   );
 }
 
@@ -2096,18 +2094,19 @@ function getLiveLevelSurfaceElevation({
   elevation = Number.NaN,
 } = {}) {
   const linkedObject = object ?? fxmLinkedPlaceableFromDisplayObject(mesh);
-  return Number(
-    elevation ??
-      mesh?.elevation ??
-      level?.elevation?.bottom ??
-      level?.bottom ??
-      document?.elevation?.bottom ??
-      document?.elevation ??
-      linkedObject?.document?.elevation?.bottom ??
-      linkedObject?.document?.elevation ??
-      linkedObject?.elevation ??
-      Number.NaN,
-  );
+  const documentElevation = document?.elevation;
+  const linkedElevation = linkedObject?.document?.elevation;
+  for (const value of [
+    elevation,
+    mesh?.elevation,
+    level?.elevation?.bottom,
+    typeof documentElevation === "object" ? documentElevation?.bottom : documentElevation,
+    typeof linkedElevation === "object" ? linkedElevation?.bottom : linkedElevation,
+    linkedObject?.elevation,
+  ]) {
+    if (typeof value === "number" && !Number.isNaN(value)) return value;
+  }
+  return Number.NaN;
 }
 
 /**
@@ -2209,23 +2208,462 @@ const canvasLiveLevelSurfaceStateFrameCache = {
   values: new Map(),
 };
 
+let liveSurfaceScreenView = null;
+let liveSurfaceScreenFrameSerial = 0;
+
+/**
+ * Identify changed screen coordinates without retaining a surface snapshot across moving frames.
+ *
+ * @param {Scene|null|undefined} scene
+ * @param {object|null} level
+ * @param {number} frameTime
+ * @returns {string|null}
+ * @private
+ */
+function movingLiveSurfaceScreenFrameKey(scene, level, frameTime) {
+  if (scene !== canvas?.scene || !level || !Number.isFinite(frameTime)) return null;
+  const primary = canvas?.primary;
+  const stage = canvas?.stage;
+  const renderer = canvas?.app?.renderer;
+  const ticker = canvas?.app?.ticker;
+  if (!primary || !stage || !renderer || !ticker) return null;
+  let viewKey;
+  try {
+    const matrix = snappedStageMatrix();
+    const viewport = getCssViewportMetrics();
+    const values = [matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty];
+    if (!values.every(Number.isFinite) || !(viewport.cssW > 0 && viewport.cssH > 0)) return null;
+    viewKey = `${viewport.key}:${values.join(":")}`;
+  } catch (err) {
+    logger.debug("FXMaster:", err);
+    return null;
+  }
+  const prior = liveSurfaceScreenView;
+  if (
+    !prior ||
+    prior.scene !== scene ||
+    prior.level !== level ||
+    prior.primary !== primary ||
+    prior.stage !== stage ||
+    prior.renderer !== renderer ||
+    prior.ticker !== ticker
+  ) {
+    liveSurfaceScreenView = {
+      scene,
+      level,
+      primary,
+      stage,
+      renderer,
+      ticker,
+      viewKey,
+      frameTime,
+      changedAt: null,
+      serial: ++liveSurfaceScreenFrameSerial,
+    };
+    return null;
+  }
+  const changed = prior.viewKey !== viewKey;
+  if (changed || prior.frameTime !== frameTime) {
+    prior.changedAt = changed ? frameTime : null;
+    prior.viewKey = viewKey;
+    prior.frameTime = frameTime;
+    prior.serial = ++liveSurfaceScreenFrameSerial;
+  }
+  return prior.changedAt === frameTime ? `fxm-moving-surface:${prior.serial}` : null;
+}
+
+/**
+ * @type {WeakMap<Set<string>, {values:string[],key:string}>}
+ */
+const liveSurfaceLevelIdKeys = new WeakMap();
+
+/** Retain validated signature fragments independently for settled and transient fade sampling. */
+const liveSurfaceSignatureRows = {
+  levels: [new WeakMap(), new WeakMap()],
+  tiles: [new WeakMap(), new WeakMap()],
+  scenes: new WeakMap(),
+};
+const LIVE_SURFACE_SIGNATURE_HISTORY_MAX = 8;
+let liveSurfaceSignatureScene = null;
+let liveSurfaceSignaturePrimary = null;
+let liveSurfaceSignatureSerial = 0;
+
+/**
+ * Release signature records when the active scene or primary group changes.
+ *
+ * @returns {void}
+ * @private
+ */
+function prepareLiveSurfaceSignatureCache() {
+  const scene = canvas?.scene ?? null;
+  const primary = canvas?.primary ?? null;
+  if (scene === liveSurfaceSignatureScene && primary === liveSurfaceSignaturePrimary) return;
+  liveSurfaceSignatureScene = scene;
+  liveSurfaceSignaturePrimary = primary;
+  liveSurfaceSignatureRows.levels = [new WeakMap(), new WeakMap()];
+  liveSurfaceSignatureRows.tiles = [new WeakMap(), new WeakMap()];
+  liveSurfaceSignatureRows.scenes = new WeakMap();
+}
+
+/**
+ * Format a Level texture signature from sampled inputs.
+ *
+ * @param {object} input
+ * @param {boolean} includeTransientFades
+ * @returns {string}
+ * @private
+ */
+function formatLiveLevelTextureSignature(input, includeTransientFades) {
+  const {
+    levelId,
+    textureId,
+    visible,
+    renderable,
+    alpha,
+    fadeOcclusion,
+    fading,
+    faded,
+    transformKey,
+    textureKey,
+    anchorX,
+    anchorY,
+  } = input;
+  const alphaKey = Number.isFinite(alpha) ? alpha.toFixed(3) : "NaN";
+  const fadeKey = includeTransientFades
+    ? Number.isFinite(fadeOcclusion)
+      ? fadeOcclusion.toFixed(3)
+      : "NaN"
+    : faded
+    ? "settled-faded"
+    : "settled-visible";
+  return `lt:${levelId}:${textureId}:${visible}:${renderable}:${alphaKey}:${fadeKey}:${
+    includeTransientFades && fading ? 1 : 0
+  }:${faded ? 1 : 0}:${transformKey}:${textureKey}:${anchorX}:${anchorY}`;
+}
+
+/**
+ * Validate current Level texture inputs before reusing a formatted signature.
+ *
+ * @param {object} mesh
+ * @param {string|number} levelId
+ * @param {string|number} textureId
+ * @param {number} visible
+ * @param {number} renderable
+ * @param {number} alpha
+ * @param {number} fadeOcclusion
+ * @param {boolean} fading
+ * @param {boolean} faded
+ * @param {string} transformKey
+ * @param {string} textureKey
+ * @param {number} anchorX
+ * @param {number} anchorY
+ * @param {boolean} includeTransientFades
+ * @returns {string}
+ * @private
+ */
+function liveLevelTextureSignature(
+  mesh,
+  levelId,
+  textureId,
+  visible,
+  renderable,
+  alpha,
+  fadeOcclusion,
+  fading,
+  faded,
+  transformKey,
+  textureKey,
+  anchorX,
+  anchorY,
+  includeTransientFades,
+) {
+  const cache = liveSurfaceSignatureRows.levels[includeTransientFades ? 1 : 0];
+  const cacheable =
+    mesh &&
+    (typeof mesh === "object" || typeof mesh === "function") &&
+    (typeof levelId === "string" || typeof levelId === "number") &&
+    (typeof textureId === "string" || typeof textureId === "number") &&
+    typeof anchorX === "number" &&
+    typeof anchorY === "number";
+  const previous = cacheable ? cache.get(mesh) : null;
+  if (
+    previous &&
+    previous.levelId === levelId &&
+    previous.textureId === textureId &&
+    previous.visible === visible &&
+    previous.renderable === renderable &&
+    previous.alpha === alpha &&
+    previous.fadeOcclusion === fadeOcclusion &&
+    previous.fading === fading &&
+    previous.faded === faded &&
+    previous.transformKey === transformKey &&
+    previous.textureKey === textureKey &&
+    previous.anchorX === anchorX &&
+    previous.anchorY === anchorY
+  )
+    return previous.key;
+  const input = {
+    levelId,
+    textureId,
+    visible,
+    renderable,
+    alpha,
+    fadeOcclusion,
+    fading,
+    faded,
+    transformKey,
+    textureKey,
+    anchorX,
+    anchorY,
+  };
+  input.key = formatLiveLevelTextureSignature(input, includeTransientFades);
+  if (cacheable) cache.set(mesh, input);
+  return input.key;
+}
+
+/**
+ * Format a Tile signature from sampled inputs.
+ *
+ * @param {object} input
+ * @param {boolean} includeTransientFades
+ * @returns {string}
+ * @private
+ */
+function formatLiveTileSignature(input, includeTransientFades) {
+  const {
+    tileId,
+    levelId,
+    visible,
+    renderable,
+    alpha,
+    fadeOcclusion,
+    revealed,
+    hovered,
+    explicit,
+    faded,
+    transformKey,
+    textureKey,
+    elevation,
+    assignedLevelsKey,
+    anchorX,
+    anchorY,
+  } = input;
+  const alphaKey = Number.isFinite(alpha) ? alpha.toFixed(3) : "NaN";
+  const fadeKey = includeTransientFades
+    ? Number.isFinite(fadeOcclusion)
+      ? fadeOcclusion.toFixed(3)
+      : "NaN"
+    : faded
+    ? "settled-faded"
+    : revealed
+    ? "settled-revealed"
+    : "settled-visible";
+  return `tile:${tileId}:${levelId}:${visible}:${renderable}:${alphaKey}:${fadeKey}:${revealed ? 1 : 0}:${
+    hovered ? 1 : 0
+  }:${explicit ? 1 : 0}:${
+    faded ? 1 : 0
+  }:${transformKey}:${textureKey}:${elevation}:${assignedLevelsKey}:${anchorX}:${anchorY}`;
+}
+
+/**
+ * Validate current Tile inputs before reusing a formatted signature.
+ *
+ * @param {object} mesh
+ * @param {string|number} tileId
+ * @param {string|number} levelId
+ * @param {number} visible
+ * @param {number} renderable
+ * @param {number} alpha
+ * @param {number} fadeOcclusion
+ * @param {object} revealState
+ * @param {string} transformKey
+ * @param {string} textureKey
+ * @param {number} elevation
+ * @param {string} assignedLevelsKey
+ * @param {number} anchorX
+ * @param {number} anchorY
+ * @param {boolean} includeTransientFades
+ * @returns {string}
+ * @private
+ */
+function liveTileSignature(
+  mesh,
+  tileId,
+  levelId,
+  visible,
+  renderable,
+  alpha,
+  fadeOcclusion,
+  revealState,
+  transformKey,
+  textureKey,
+  elevation,
+  assignedLevelsKey,
+  anchorX,
+  anchorY,
+  includeTransientFades,
+) {
+  const { revealed, hovered, explicit, faded } = revealState;
+  const cache = liveSurfaceSignatureRows.tiles[includeTransientFades ? 1 : 0];
+  const cacheable =
+    mesh &&
+    (typeof mesh === "object" || typeof mesh === "function") &&
+    (typeof tileId === "string" || typeof tileId === "number") &&
+    (typeof levelId === "string" || typeof levelId === "number") &&
+    typeof anchorX === "number" &&
+    typeof anchorY === "number";
+  const previous = cacheable ? cache.get(mesh) : null;
+  if (
+    previous &&
+    previous.tileId === tileId &&
+    previous.levelId === levelId &&
+    previous.visible === visible &&
+    previous.renderable === renderable &&
+    previous.alpha === alpha &&
+    previous.fadeOcclusion === fadeOcclusion &&
+    previous.revealed === revealed &&
+    previous.hovered === hovered &&
+    previous.explicit === explicit &&
+    previous.faded === faded &&
+    previous.transformKey === transformKey &&
+    previous.textureKey === textureKey &&
+    previous.elevation === elevation &&
+    previous.assignedLevelsKey === assignedLevelsKey &&
+    previous.anchorX === anchorX &&
+    previous.anchorY === anchorY
+  )
+    return previous.key;
+  const input = {
+    tileId,
+    levelId,
+    visible,
+    renderable,
+    alpha,
+    fadeOcclusion,
+    revealed,
+    hovered,
+    explicit,
+    faded,
+    transformKey,
+    textureKey,
+    elevation,
+    assignedLevelsKey,
+    anchorX,
+    anchorY,
+  };
+  input.key = formatLiveTileSignature(input, includeTransientFades);
+  if (cacheable) cache.set(mesh, input);
+  return input.key;
+}
+
+/**
+ * Reuse a complete signature while every ordered scene fragment remains equal.
+ *
+ * @param {Scene|null|undefined} scene
+ * @param {boolean} includeTransientFades
+ * @param {string[]} parts
+ * @returns {string}
+ * @private
+ */
+function joinLiveSurfaceSignatures(scene, includeTransientFades, parts) {
+  const cacheable = scene && (typeof scene === "object" || typeof scene === "function");
+  let sceneCache = cacheable ? liveSurfaceSignatureRows.scenes.get(scene) : null;
+  const mode = includeTransientFades ? 1 : 0;
+  const previous = sceneCache?.states[mode];
+  let unchanged = !!previous && previous.parts.length === parts.length;
+  if (unchanged) {
+    for (let i = 0; i < parts.length; i++) {
+      if (previous.parts[i] !== parts[i]) {
+        unchanged = false;
+        break;
+      }
+    }
+  }
+  if (unchanged) return previous.key;
+  const key = parts.join("|");
+  if (cacheable) {
+    if (!sceneCache) {
+      sceneCache = { states: [null, null], settledKeys: new Map() };
+      liveSurfaceSignatureRows.scenes.set(scene, sceneCache);
+    }
+    const state = { parts, key };
+    if (!includeTransientFades) {
+      let compactKey = sceneCache.settledKeys.get(key);
+      if (compactKey) sceneCache.settledKeys.delete(key);
+      else compactKey = `fxm-surface:${++liveSurfaceSignatureSerial}`;
+      sceneCache.settledKeys.set(key, compactKey);
+      if (sceneCache.settledKeys.size > LIVE_SURFACE_SIGNATURE_HISTORY_MAX) {
+        sceneCache.settledKeys.delete(sceneCache.settledKeys.keys().next().value);
+      }
+      state.compactKey = compactKey;
+    }
+    sceneCache.states[mode] = state;
+  }
+  return key;
+}
+
+/**
+ * Encode current Level assignments without cloning unchanged native string sets.
+ *
+ * @param {object|null|undefined} document
+ * @returns {string}
+ * @private
+ */
+function liveSurfaceAssignedLevelIdsKey(document) {
+  const doc = document?.document ?? document ?? null;
+  const raw = doc?.levels ?? document?.levels ?? null;
+  if (
+    raw instanceof Set &&
+    Object.getPrototypeOf(raw) === Set.prototype &&
+    !Object.hasOwn(raw, Symbol.iterator) &&
+    raw[Symbol.iterator] === Set.prototype.values
+  ) {
+    const previous = liveSurfaceLevelIdKeys.get(raw);
+    let unchanged = !!previous;
+    let index = 0;
+    let normalized = true;
+    for (const value of raw) {
+      if (typeof value !== "string" || !value) {
+        normalized = false;
+        break;
+      }
+      if (unchanged && previous.values[index] !== value) unchanged = false;
+      index++;
+    }
+    if (normalized) {
+      if (unchanged && index === previous.values.length) return previous.key;
+      const values = Array.from(raw);
+      const key = values.slice().sort().join(",");
+      liveSurfaceLevelIdKeys.set(raw, { values, key });
+      return key;
+    }
+  }
+  return Array.from(fxmGetDocumentLevelIds(document) ?? [])
+    .sort()
+    .join(",");
+}
+
+/** Invalidate reusable pixels when native rendered state is unavailable. */
+let unvalidatedLiveSurfaceRevision = 0;
+
 /**
  * Inspect the current live native-Level surface state.
  *
  * The result includes a stable signature and optional transient hover-fade state for dynamic Tile-coverage refreshes. Scene-suppression consumers disable transient fade sampling because native Level SURFACE reveals are dirty-state driven and rebuilding a full viewport suppression mask for every frame of an unrelated Tile fade is prohibitively expensive. Raw mouse coordinates are excluded because Foundry changes the occluded-surface set only when the pointer crosses a relevant Define Surface boundary, while `canvas.mousePosition` changes for every pointer event anywhere on the canvas.
  *
  * @param {Scene|null|undefined} [scene=canvas?.scene ?? null]
- * @param {{ presynced?: boolean, includeTransientFades?: boolean }} [options]
+ * @param {{ presynced?: boolean, includeTransientFades?: boolean, cameraInvalidates?: boolean }} [options] Screen-space consumers can replace signature inspection with a fresh frame key after camera-coordinate changes.
  * @returns {{ key: string, forceRefresh: boolean }}
  */
 export function getCanvasLiveLevelSurfaceState(
   scene = canvas?.scene ?? null,
-  { presynced = false, includeTransientFades = true } = {},
+  { presynced = false, includeTransientFades = true, cameraInvalidates = false } = {},
 ) {
   /**
    * Foundry's occlusion mask remains an autoRender=false CachedContainer after core tickers apply primary and perception state. Dirty-only rendering keeps surface-aware suppression synchronized with the current alpha channel without repeating broader core updates.
    */
-  const { occlusionRevision } = syncCanvasLiveLevelSurfaceState({ presyncedCoreState: presynced });
+  const liveState = syncCanvasLiveLevelSurfaceState({ presyncedCoreState: presynced });
+  const { occlusionRevision } = liveState;
 
   const currentLevel = getCanvasLevel();
   const occlusionMask = canvas?.masks?.occlusion ?? null;
@@ -2245,6 +2683,10 @@ export function getCanvasLiveLevelSurfaceState(
         3,
       )}:${occlusionRevision}:${occludedSurfaceKeys.join(",")}`
     : "";
+  if (cameraInvalidates && presynced && !includeTransientFades && liveState.ready === true && frameCacheKey) {
+    const movingKey = movingLiveSurfaceScreenFrameKey(scene, currentLevel, frameTime);
+    if (movingKey) return { key: `${movingKey}:${frameCacheKey}`, forceRefresh: false };
+  }
   if (presynced && frameCacheKey) {
     if (canvasLiveLevelSurfaceStateFrameCache.frameTime !== frameTime) {
       canvasLiveLevelSurfaceStateFrameCache.frameTime = frameTime;
@@ -2255,8 +2697,10 @@ export function getCanvasLiveLevelSurfaceState(
   }
 
   const parts = [];
+  prepareLiveSurfaceSignatureCache();
   let forceRefresh = false;
   const hoverFadeElevation = getCanvasPrimaryHoverFadeElevation();
+  const revealContext = createLiveSurfaceRevealContext(hoverFadeElevation);
   const hoverKey = Number.isFinite(hoverFadeElevation) ? hoverFadeElevation.toFixed(3) : "NaN";
   parts.push(`scene:${scene?.id ?? ""}`);
   parts.push(`current:${currentLevel?.id ?? ""}`);
@@ -2271,8 +2715,8 @@ export function getCanvasLiveLevelSurfaceState(
   for (const level of getSceneLevels(scene)) {
     const levelId = level?.id ?? "";
     if (!levelId) continue;
-    const bottom = Number(level?.elevation?.bottom ?? level?.bottom ?? Number.NaN);
-    const top = Number(level?.elevation?.top ?? level?.top ?? Number.NaN);
+    const bottom = Number(level?.elevation?.bottom ?? Number.NaN);
+    const top = Number(level?.elevation?.top ?? Number.NaN);
     const bottomKey = Number.isFinite(bottom) ? bottom.toFixed(3) : "NaN";
     const topKey = Number.isFinite(top) ? top.toFixed(3) : "NaN";
     parts.push(`lvl:${levelId}:${level?.isView ? 1 : 0}:${level?.isVisible ? 1 : 0}:${bottomKey}:${topKey}`);
@@ -2285,7 +2729,7 @@ export function getCanvasLiveLevelSurfaceState(
     /**
      * Foundry v14 exposes Define Surface hover and token membership through CanvasOcclusionMask#occludedSurfaces. Full-scene Level textures require per-frame sampling only for live fade state and rendered mesh properties, without repeated geometric mouse or controlled-token hit tests.
      */
-    const hoverFadeState = fxmGetPublicHoverFadeState(liveMesh) ?? fxmGetPublicHoverFadeState(mesh) ?? null;
+    const hoverFadeState = getRenderedHoverFadeState(liveMesh) ?? getRenderedHoverFadeState(mesh) ?? null;
     const levelId =
       mesh?.level?.id ??
       mesh?.level?.document?.id ??
@@ -2293,14 +2737,13 @@ export function getCanvasLiveLevelSurfaceState(
       mesh?.object?.document?.level?.id ??
       "";
     const alpha = Number(liveMesh?.worldAlpha ?? liveMesh?.alpha ?? mesh?.worldAlpha ?? mesh?.alpha ?? 1);
-    const fadeOcclusion = Number(
-      liveMesh?.fadeOcclusion ??
-        liveMesh?.shader?.uniforms?.fadeOcclusion ??
-        mesh?.fadeOcclusion ??
-        mesh?.shader?.uniforms?.fadeOcclusion ??
-        hoverFadeState?.occlusion ??
-        0,
-    );
+    const renderedState = getRenderedOcclusionState(liveMesh);
+    const secondaryState = liveMesh === mesh ? renderedState : getRenderedOcclusionState(mesh);
+    if (!renderedState || !secondaryState) {
+      forceRefresh = true;
+      parts.push(`unvalidated:${++unvalidatedLiveSurfaceRevision}`);
+    }
+    const fadeOcclusion = Math.max(renderedState?.fade ?? 0, secondaryState?.fade ?? 0, hoverFadeState?.occlusion ?? 0);
     const fading = hoverFadeState?.fading === true;
     const faded = hoverFadeState?.faded === true;
     if (
@@ -2322,20 +2765,23 @@ export function getCanvasLiveLevelSurfaceState(
       index;
     const visible = liveMesh?.visible === false ? 0 : 1;
     const renderable = liveMesh?.renderable === false ? 0 : 1;
-    const alphaKey = Number.isFinite(alpha) ? alpha.toFixed(3) : "NaN";
-    const fadeKey = includeTransientFades
-      ? Number.isFinite(fadeOcclusion)
-        ? fadeOcclusion.toFixed(3)
-        : "NaN"
-      : faded
-      ? "settled-faded"
-      : "settled-visible";
     parts.push(
-      `lt:${levelId}:${textureId}:${visible}:${renderable}:${alphaKey}:${fadeKey}:${
-        includeTransientFades && fading ? 1 : 0
-      }:${faded ? 1 : 0}:${localTransformChainKey(liveMesh, canvas?.stage)}:${textureContentKey(
-        liveMesh?.texture ?? mesh?.texture,
-      )}:${liveMesh?.anchor?.x ?? 0}:${liveMesh?.anchor?.y ?? 0}`,
+      liveLevelTextureSignature(
+        mesh,
+        levelId,
+        textureId,
+        visible,
+        renderable,
+        alpha,
+        fadeOcclusion,
+        fading,
+        faded,
+        localTransformChainKey(liveMesh, canvas?.stage),
+        textureContentKey(liveMesh?.texture ?? mesh?.texture),
+        liveMesh?.anchor?.x ?? 0,
+        liveMesh?.anchor?.y ?? 0,
+        !!includeTransientFades,
+      ),
     );
   }
 
@@ -2347,13 +2793,13 @@ export function getCanvasLiveLevelSurfaceState(
     const document = tileObject?.document ?? tileObject ?? null;
     const elevation = Number(mesh?.elevation ?? document?.elevation ?? tileObject?.elevation ?? Number.NaN);
     const level = mesh?.level ?? tileObject?.level ?? document?.level ?? null;
-    const revealState = getCanvasLiveLevelSurfaceRevealState(liveMesh, {
-      mesh: liveMesh,
-      object: tileObject,
-      document,
-      level,
-      elevation,
-    });
+    const surfaceOptions = revealContext.surfaceOptions;
+    surfaceOptions.mesh = liveMesh;
+    surfaceOptions.object = tileObject;
+    surfaceOptions.document = document;
+    surfaceOptions.level = level;
+    surfaceOptions.elevation = elevation;
+    const revealState = inspectLiveSurfaceRevealState(liveMesh, surfaceOptions, revealContext);
     const tileId = tileObject?.document?.id ?? tileObject?.id ?? index;
     const levelId = mesh?.level?.id ?? tileObject?.level?.id ?? tileObject?.document?.level?.id ?? "";
     const alpha = Number(
@@ -2365,14 +2811,11 @@ export function getCanvasLiveLevelSurfaceState(
         tileObject?.document?.alpha ??
         0,
     );
-    const fadeOcclusion = Number(
-      liveMesh?.fadeOcclusion ??
-        liveMesh?.shader?.uniforms?.fadeOcclusion ??
-        mesh?.fadeOcclusion ??
-        mesh?.shader?.uniforms?.fadeOcclusion ??
-        revealState.fadeOcclusion ??
-        0,
-    );
+    const fadeOcclusion = Number(revealState.fadeOcclusion);
+    if (!getRenderedOcclusionState(liveMesh) || (liveMesh !== mesh && !getRenderedOcclusionState(mesh))) {
+      forceRefresh = true;
+      parts.push(`unvalidated:${++unvalidatedLiveSurfaceRevision}`);
+    }
     if (
       includeTransientFades &&
       (revealState.fading || (Number.isFinite(fadeOcclusion) && fadeOcclusion > 0.001 && fadeOcclusion < 0.999))
@@ -2382,31 +2825,34 @@ export function getCanvasLiveLevelSurfaceState(
 
     const visible = liveMesh?.visible === false ? 0 : 1;
     const renderable = liveMesh?.renderable === false ? 0 : 1;
-    const alphaKey = Number.isFinite(alpha) ? alpha.toFixed(3) : "NaN";
-    const fadeKey = includeTransientFades
-      ? Number.isFinite(fadeOcclusion)
-        ? fadeOcclusion.toFixed(3)
-        : "NaN"
-      : revealState.faded
-      ? "settled-faded"
-      : revealState.revealed
-      ? "settled-revealed"
-      : "settled-visible";
     parts.push(
-      `tile:${tileId}:${levelId}:${visible}:${renderable}:${alphaKey}:${fadeKey}:${revealState.revealed ? 1 : 0}:${
-        revealState.hovered ? 1 : 0
-      }:${revealState.explicit ? 1 : 0}:${revealState.faded ? 1 : 0}:${localTransformChainKey(
-        liveMesh,
-        canvas?.stage,
-      )}:${textureContentKey(liveMesh?.texture ?? mesh?.texture)}:${elevation}:${Array.from(
-        fxmGetDocumentLevelIds(document) ?? [],
-      )
-        .sort()
-        .join(",")}:${liveMesh?.anchor?.x ?? 0}:${liveMesh?.anchor?.y ?? 0}`,
+      liveTileSignature(
+        mesh,
+        tileId,
+        levelId,
+        visible,
+        renderable,
+        alpha,
+        fadeOcclusion,
+        revealState,
+        localTransformChainKey(liveMesh, canvas?.stage),
+        textureContentKey(liveMesh?.texture ?? mesh?.texture),
+        elevation,
+        liveSurfaceAssignedLevelIdsKey(document),
+        liveMesh?.anchor?.x ?? 0,
+        liveMesh?.anchor?.y ?? 0,
+        !!includeTransientFades,
+      ),
     );
   }
 
-  const value = { key: parts.join("|"), forceRefresh };
+  const value = { key: joinLiveSurfaceSignatures(scene, includeTransientFades, parts), forceRefresh };
+  if (!includeTransientFades) {
+    const state = liveSurfaceSignatureRows.scenes.get(scene)?.states[0];
+    if (state?.key === value.key && state.compactKey) {
+      Object.defineProperty(value, "__fxmasterSignatureKey", { value: state.compactKey });
+    }
+  }
   if (presynced && frameCacheKey) canvasLiveLevelSurfaceStateFrameCache.values.set(frameCacheKey, value);
   return value;
 }
@@ -2422,4 +2868,17 @@ export function getCanvasLiveLevelSurfaceState(
  */
 export function buildCanvasLiveLevelSurfaceSignature(scene = canvas?.scene ?? null, options = {}) {
   return getCanvasLiveLevelSurfaceState(scene, options).key;
+}
+
+/** Return a display label for a scene Level. */
+export function getSceneLevelLabel(level) {
+  const candidates = [level?.name, level?.id];
+
+  for (const candidate of candidates) {
+    if (candidate == null) continue;
+    const text = String(candidate).trim();
+    if (text) return text;
+  }
+
+  return String(level?.id ?? game.i18n.localize("FXMASTER.Common.Unknown"));
 }

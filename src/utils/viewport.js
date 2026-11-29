@@ -381,41 +381,39 @@ export function getCssViewportMetrics() {
 }
 
 /**
- * Compute a safe render resolution for a given CSS-sized area, respecting both renderer.resolution and MAX_TEXTURE_SIZE.
- *
- * @param {number} cssW
- * @param {number} cssH
- * @returns {number}
+ * Return the maximum texture edge for the current WebGL context.
+ * @param {PIXI.Renderer} [renderer]
+ * @returns {number} Maximum edge length in physical pixels.
  */
-export function getRendererMaxTextureSize(renderer = canvas?.app?.renderer) {
+export function getRendererMaxTextureSize(renderer = globalThis.canvas?.app?.renderer) {
   const gl = renderer?.gl;
-  if (!gl) return 8192;
-
+  if (!gl || renderer.context?.isLost) return 8192;
   const cached = _maxTextureSizeCache.get(gl);
-  if (Number.isFinite(cached) && cached > 0) return cached;
-
-  let max = 8192;
+  if (cached && cached.uid === renderer.CONTEXT_UID) return cached.max;
   try {
-    max = gl?.getParameter?.(gl.MAX_TEXTURE_SIZE) || 8192;
+    const max = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    if (Number.isFinite(max) && max > 0) {
+      _maxTextureSizeCache.set(gl, { uid: renderer.CONTEXT_UID, max });
+      return max;
+    }
   } catch (err) {
     logger.debug("FXMaster:", err);
   }
-  _maxTextureSizeCache.set(gl, max);
-  return max;
+  return 8192;
 }
 
-export function safeResolutionForCssArea(cssW, cssH) {
-  const r = canvas?.app?.renderer;
-  if (!r) return 1;
-
-  const max = getRendererMaxTextureSize(r);
-  const base = r.resolution || window.devicePixelRatio || 1;
-
+/**
+ * Limit filter resolution to the active renderer and the physical texture dimensions it supports.
+ * @param {number} cssW
+ * @param {number} cssH
+ * @param {PIXI.Renderer} [renderer]
+ * @returns {number} Physical pixels per CSS pixel.
+ */
+export function safeResolutionForCssArea(cssW, cssH, renderer = globalThis.canvas?.app?.renderer) {
+  if (!renderer) return 1;
+  const base = renderer.resolution || window.devicePixelRatio || 1;
   const span = Math.max(1, Math.ceil(Number(cssW) || 1), Math.ceil(Number(cssH) || 1));
-  const texLimited = max / span;
-
-  const safe = Math.max(0.5, Math.min(base, texLimited));
-  return safe;
+  return Math.min(base, getRendererMaxTextureSize(renderer) / span);
 }
 
 /**
@@ -428,6 +426,6 @@ export function safeResolutionForCssArea(cssW, cssH) {
  */
 export function safeMaskResolutionForCssArea(cssW, cssH, max = 1) {
   const safe = safeResolutionForCssArea(cssW, cssH);
-  const cap = Number.isFinite(max) ? max : 1;
-  return Math.max(0.5, Math.min(cap, safe));
+  const cap = Number.isFinite(max) && max > 0 ? max : 1;
+  return Math.min(cap, safe);
 }

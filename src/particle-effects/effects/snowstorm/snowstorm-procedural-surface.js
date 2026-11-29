@@ -1,3 +1,13 @@
+import { FXMasterProgramFilter } from "../../../filter-effects/effect-program.js";
+import {
+  copyPoint,
+  resolveProceduralDimensions as resolveDimensions,
+  stageScale,
+  cssPointToWorld,
+  copyMatrixSnapshot,
+  cameraChangeDetails,
+  ProceduralSurfaceRuntime,
+} from "../../backgrounds/background-runtime.js";
 import { logger } from "../../../logger.js";
 import { geometricDirectionToCanvasVector } from "../../../utils/math.js";
 import { getCssViewportMetrics, rawStageMatrix } from "../../../utils/viewport.js";
@@ -448,6 +458,7 @@ class SnowstormProceduralQuad extends PIXI.Container {
     shader.uniforms.uWorldAlpha = this.worldAlpha;
     renderer.batch.flush();
     renderer.state.set(this.state);
+    FXMasterProgramFilter.selectProgram(shader, renderer);
     renderer.shader.bind(shader);
     renderer.geometry.bind(this.geometry, shader);
     renderer.geometry.draw(PIXI.DRAW_MODES.TRIANGLES);
@@ -479,7 +490,7 @@ function snowstormProgramForMode(topDown = false) {
   if (!program) {
     const fragmentShader = topDown ? SNOWSTORM_FRAGMENT_SHADER_TOP_DOWN : SNOWSTORM_FRAGMENT_SHADER_SIDE_VIEW;
     const name = topDown ? "fxmaster-snowstorm-top-down" : "fxmaster-snowstorm-side-view";
-    program = PIXI.Program.from(VERTEX_SHADER, fragmentShader, name);
+    program = FXMasterProgramFilter.registerProgram(PIXI.Program.from(VERTEX_SHADER, fragmentShader, name));
     SNOWSTORM_PROGRAM_CACHE.set(key, program);
   }
   return program;
@@ -494,52 +505,6 @@ const SNOWSTORM_TOP_DOWN_CAMERA_PAN_THRESHOLD_PX = 0.35;
 const SNOWSTORM_TOP_DOWN_CAMERA_ZOOM_THRESHOLD = 0.0006;
 const SNOWSTORM_TOP_DOWN_FOCUS_EPSILON_GRID = 0.04;
 
-function finiteOr(value, fallback = 0) {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : fallback;
-}
-
-function stageScale(matrix = null) {
-  try {
-    const m = matrix ?? rawStageMatrix(globalThis.canvas?.stage);
-    return Math.max(0.0001, Math.hypot(finiteOr(m?.a, 1), finiteOr(m?.b, 0)));
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-    return 1;
-  }
-}
-
-function cssPointToWorld(x, y, matrix = null) {
-  try {
-    const source = matrix ?? rawStageMatrix(globalThis.canvas?.stage);
-    const inverse = source?.clone
-      ? source.clone()
-      : new PIXI.Matrix(
-          source?.a ?? 1,
-          source?.b ?? 0,
-          source?.c ?? 0,
-          source?.d ?? 1,
-          source?.tx ?? 0,
-          source?.ty ?? 0,
-        );
-    inverse.invert();
-    return {
-      x: inverse.a * x + inverse.c * y + inverse.tx,
-      y: inverse.b * x + inverse.d * y + inverse.ty,
-    };
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-    return { x, y };
-  }
-}
-
-function copyPoint(point, fallback = { x: 0, y: 0 }) {
-  return {
-    x: finiteOr(point?.x, finiteOr(fallback?.x, 0)),
-    y: finiteOr(point?.y, finiteOr(fallback?.y, 0)),
-  };
-}
-
 function mixPoint(from, to, amount = 0) {
   const a = copyPoint(from);
   const b = copyPoint(to, a);
@@ -548,30 +513,6 @@ function mixPoint(from, to, amount = 0) {
     x: a.x + (b.x - a.x) * t,
     y: a.y + (b.y - a.y) * t,
   };
-}
-
-function copyMatrixSnapshot(matrix) {
-  return {
-    a: finiteOr(matrix?.a, 1),
-    b: finiteOr(matrix?.b, 0),
-    c: finiteOr(matrix?.c, 0),
-    d: finiteOr(matrix?.d, 1),
-    tx: finiteOr(matrix?.tx, 0),
-    ty: finiteOr(matrix?.ty, 0),
-  };
-}
-
-function cameraChangeDetails(current, previous, cssW, cssH) {
-  if (!current || !previous) return { pan: 0, zoom: 0, zoomPixels: 0, total: 0 };
-  const pan = Math.hypot(current.tx - previous.tx, current.ty - previous.ty);
-  const zoom = Math.max(
-    Math.abs(current.a - previous.a),
-    Math.abs(current.b - previous.b),
-    Math.abs(current.c - previous.c),
-    Math.abs(current.d - previous.d),
-  );
-  const zoomPixels = zoom * Math.max(cssW, cssH) * 0.35;
-  return { pan, zoom, zoomPixels, total: pan + zoomPixels };
 }
 
 function normalizedRangeFraction(owner, key, value, fallback = 0) {
@@ -650,17 +591,6 @@ function stableSeed(value) {
   return (hash >>> 0) / 4294967295;
 }
 
-function resolveDimensions(source) {
-  const dimensions = source?.dimensions ?? source ?? globalThis.canvas?.dimensions ?? {};
-  const rect = dimensions.sceneRect ?? dimensions.rect ?? {};
-  const x = Number(rect.x ?? dimensions.sceneX ?? 0) || 0;
-  const y = Number(rect.y ?? dimensions.sceneY ?? 0) || 0;
-  const width = Math.max(1, Number(rect.width ?? rect.w ?? dimensions.sceneWidth ?? dimensions.width ?? 1) || 1);
-  const height = Math.max(1, Number(rect.height ?? rect.h ?? dimensions.sceneHeight ?? dimensions.height ?? 1) || 1);
-  const gridSize = Math.max(1, Number(dimensions.size ?? globalThis.canvas?.dimensions?.size ?? 100) || 100);
-  return { x, y, width, height, gridSize, source: dimensions };
-}
-
 function monotonicNow(ticker = null) {
   const tickerTime = Number(ticker?.lastTime);
   if (Number.isFinite(tickerTime) && tickerTime >= 0) return tickerTime;
@@ -671,11 +601,12 @@ function monotonicNow(ticker = null) {
 /**
  * Procedural snowstorm renderer based on Foundry's blizzard weather composition.
  */
-export class SnowstormProceduralSurface {
+export class SnowstormProceduralSurface extends ProceduralSurfaceRuntime {
   /**
    * @param {{owner?:PIXI.Container|null, options?:object, dimensions?:object, renderer?:object, ticker?:object}} [config]
    */
   constructor({ owner = null, options = {}, dimensions = null, renderer = null, ticker = null } = {}) {
+    super();
     this.owner = owner ?? null;
     this.options = options ?? {};
     this.context = this.options?.__fxmParticleContext ?? owner?.__fxmParticleContext ?? null;
@@ -931,14 +862,6 @@ export class SnowstormProceduralSurface {
     if (this._topDownBlend >= 1) this._topDownTransitionActive = false;
   }
 
-  _queueTopDownRecenter(target, now, settleMs) {
-    this._topDownPendingFocusGrid = copyPoint(target.anchorGrid, this._topDownPendingFocusGrid);
-    this._topDownRecenterAfter = Math.max(
-      Number(this._topDownRecenterAfter) || 0,
-      now + Math.max(0, Number(settleMs) || 0),
-    );
-  }
-
   _updateTopDownField(target, now, cameraChange) {
     const focus = copyPoint(target?.anchorGrid, this._topDownCurrentFocusGrid ?? { x: 0, y: 0 });
 
@@ -1065,25 +988,6 @@ export class SnowstormProceduralSurface {
     this._cameraChangePending = false;
   }
 
-  _registerCanvasPanHook() {
-    if (this._hasScopedContext() || this._canvasPanHookId !== undefined || !globalThis.Hooks?.on) return;
-    this._canvasPanHookId = Hooks.on("canvasPan", () => {
-      this._cameraChangePending = true;
-    });
-  }
-
-  _unregisterCanvasPanHook() {
-    if (this._canvasPanHookId !== undefined) {
-      try {
-        Hooks.off("canvasPan", this._canvasPanHookId);
-      } catch (err) {
-        logger.debug("FXMaster:", err);
-      }
-    }
-    this._canvasPanHookId = undefined;
-    this._cameraChangePending = false;
-  }
-
   /** @param {object|null|undefined} dimensions */
   setDimensions(dimensions) {
     if (this.destroyed) return;
@@ -1133,20 +1037,6 @@ export class SnowstormProceduralSurface {
     this.update(0);
   }
 
-  stop() {
-    if (this.destroyed) return;
-    if (this.running) {
-      try {
-        this.ticker?.remove?.(this._tick);
-      } catch (err) {
-        logger.debug("FXMaster:", err);
-      }
-    }
-    this.running = false;
-    this._unregisterCanvasPanHook();
-    if (this.displayObject) this.displayObject.renderable = false;
-  }
-
   /** @param {number|object} [_delta] */
   update(_delta = 0) {
     if (this.destroyed || !this.displayObject || this.displayObject.destroyed || !this.shader?.uniforms) return;
@@ -1154,27 +1044,6 @@ export class SnowstormProceduralSurface {
     this.shader.uniforms.uTime = now / 1000;
     this._updateDirectionUniform();
     this._updateViewUniforms(now);
-  }
-
-  destroy() {
-    if (this.destroyed) return;
-    this.stop();
-    this.destroyed = true;
-    try {
-      this.displayObject?.parent?.removeChild?.(this.displayObject);
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    try {
-      this.displayObject?.destroy?.({ children: true });
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    this.shader = null;
-    this._uniforms = null;
-    this.displayObject = null;
-    this.owner = null;
-    this.ticker = null;
   }
 }
 

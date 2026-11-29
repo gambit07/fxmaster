@@ -1,11 +1,12 @@
-import { FXMasterFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
+import { FXMasterProgramFilter } from "../effect-program.js";
+import { FXMasterSceneFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
 import fragment from "../shaders/lightning.frag";
 import { packageId, MAX_EDGES } from "../../constants.js";
 import { easeFunctions } from "../../ease.js";
 import { logger } from "../../logger.js";
 
 /** Produces randomized, audio-aware, and synchronized lightning flashes. */
-export class LightningFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
+export class LightningFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgramFilter) {
   /**
    * @param {object} [options={}] Initial filter options.
    * @param {string} [id] Stable filter identifier.
@@ -594,13 +595,5 @@ export class LightningFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
     this._removeTicker();
     this._cancelFlashWork();
     super.destroy(options);
-  }
-
-  /** Apply the filter within the scene rendering area. */
-  apply(filterSystem, input, output, clear, currentState) {
-    return this.applyWithLock(filterSystem, input, output, clear, currentState, {
-      area: "sceneRect",
-      setDeviceToCss: false,
-    });
   }
 }

@@ -1,3 +1,5 @@
+import { FXMasterProgramFilter } from "./filter-effects/effect-program.js";
+import { particleRuntime } from "./particle-effects/runtime.js";
 import { collectActiveEffectDefinitions } from "./common/effect-activation.js";
 import { registerSettings } from "./settings.js";
 import { registerHooks } from "./hooks.js";
@@ -54,8 +56,7 @@ import {
   collectionValues,
   computeRegionGatePass,
   getRegionParticleEffectDefinitions,
-  installTileRefreshStateGuard,
-  installTokenRulerGridHighlightGuard,
+  getRegionFilterEffectDefinitions,
 } from "./utils.js";
 import { FXMasterBaseFormV2 } from "./base-form.js";
 import {
@@ -84,6 +85,7 @@ import "../css/fx-layers.css";
 CONFIG.fxmaster = CONFIG.fxmaster || {};
 CONFIG.fxmaster.collectActiveEffectDefinitions = collectActiveEffectDefinitions;
 CONFIG.fxmaster.FXMasterParticleEffect = FXMasterParticleEffect;
+CONFIG.fxmaster.particleRuntime = particleRuntime;
 CONFIG.fxmaster.normalizeParticleEmitterColor =
   FXMasterParticleEffect.normalizeParticleEmitterColor.bind(FXMasterParticleEffect);
 CONFIG.fxmaster.sanitizeParticleEmitterColorBehaviors =
@@ -97,6 +99,7 @@ CONFIG.fxmaster.particleBackgroundNow = particleBackgroundNow;
 CONFIG.fxmaster.particleBackgroundMonotonicNow = particleBackgroundMonotonicNow;
 CONFIG.fxmaster.customVertex2D = customVertex2D;
 CONFIG.fxmaster.FXMasterFilterEffectMixin = FXMasterFilterEffectMixin;
+CONFIG.fxmaster.FXMasterProgramFilter = FXMasterProgramFilter;
 CONFIG.fxmaster.prepareFilterShaderSources = prepareFilterShaderSources;
 CONFIG.fxmaster.filterPresentationPasses = FILTER_PRESENTATION_PASSES;
 CONFIG.fxmaster.filterPresentationPassValues = FILTER_PRESENTATION_PASS_VALUES;
@@ -121,6 +124,7 @@ CONFIG.fxmaster.isPlainObject = isPlainObject;
 CONFIG.fxmaster.hasOwn = hasOwn;
 CONFIG.fxmaster.collectionValues = collectionValues;
 CONFIG.fxmaster.computeRegionGatePass = computeRegionGatePass;
+CONFIG.fxmaster.getRegionFilterEffectDefinitions = getRegionFilterEffectDefinitions;
 CONFIG.fxmaster.getRegionParticleEffectDefinitions = getRegionParticleEffectDefinitions;
 CONFIG.fxmaster.normalizeEffectDefinition = normalizeEffectDefinition;
 CONFIG.fxmaster.normalizeEffectOptionsForRuntime = normalizeEffectOptionsForRuntime;
@@ -267,11 +271,7 @@ function resolveWeatherEffectConfigLabel(effectClass, fallbackLabel = "") {
 }
 
 Hooks.once("init", function () {
-  installTileRefreshStateGuard();
   registerSettings();
-  installTokenRulerGridHighlightGuard();
-  Hooks.once("ready", installTokenRulerGridHighlightGuard);
-  Hooks.on("canvasReady", installTokenRulerGridHighlightGuard);
   registerHooks();
   registerLayers();
   registerParticleBackgroundQueries();

@@ -43,6 +43,85 @@ function createCanvas(width, height) {
   return canvas;
 }
 
+let snowBrush;
+let snowStampContext;
+
+/** Stretch the middle of a feathered circular brush into a continuous movement trail. */
+function paintSnowTrail(context, from, to, width) {
+  if (!snowBrush) {
+    const brush = createCanvas(128, 128);
+    const paint = brush?.getContext("2d");
+    if (!paint) return false;
+    const gradient = paint.createRadialGradient(64, 64, 0, 64, 64, 64);
+    for (const [offset, alpha] of [
+      [0, 1],
+      [0.3, 1],
+      [0.4, 0.91],
+      [0.49, 0.67],
+      [0.62, 0.42],
+      [0.76, 0.21],
+      [0.88, 0.09],
+      [1, 0],
+    ]) {
+      gradient.addColorStop(offset, `rgba(255,255,255,${alpha})`);
+    }
+    paint.fillStyle = gradient;
+    paint.fillRect(0, 0, 128, 128);
+    snowBrush = brush;
+  }
+
+  const radius = width * 1.375;
+  const dx = to.x - from.x,
+    dy = to.y - from.y;
+  const length = Math.hypot(dx, dy);
+  if (length === 0) {
+    context.drawImage(snowBrush, from.x - radius, from.y - radius, radius * 2, radius * 2);
+    return true;
+  }
+  const cap = Math.min(64, Math.ceil(radius));
+  const middle = Math.max(1, Math.round((length * cap) / radius));
+  const w = cap * 2 + middle,
+    h = cap * 2;
+  snowStampContext ??= createCanvas(w, h)?.getContext("2d");
+  if (!snowStampContext) return false;
+  const stamp = snowStampContext.canvas;
+  if (stamp.width < w) stamp.width = 2 ** Math.ceil(Math.log2(w));
+  if (stamp.height < h) stamp.height = 2 ** Math.ceil(Math.log2(h));
+  snowStampContext.clearRect(0, 0, w + 1, h + 1);
+  snowStampContext.drawImage(snowBrush, 0, 0, 64, 128, 0, 0, cap, h);
+  snowStampContext.drawImage(snowBrush, 63, 0, 2, 128, cap, 0, middle, h);
+  snowStampContext.drawImage(snowBrush, 64, 0, 64, 128, cap + middle, 0, cap, h);
+  context.setTransform(dx / length, dy / length, -dy / length, dx / length, from.x, from.y);
+  context.drawImage(stamp, 0, 0, w, h, -radius, -radius, length + radius * 2, radius * 2);
+  return true;
+}
+
+/** Overwrite complete timestamp texels so crossings cannot blend bytes from two clocks. */
+function stampSnowTrailTime(context, from, to, radius, color) {
+  const [a, b] = from.y <= to.y ? [from, to] : [to, from];
+  const dx = b.x - a.x,
+    dy = b.y - a.y;
+  const length = Math.hypot(dx, dy);
+  const tangentHeight = length ? (radius * dx) / length : 0;
+  const top = Math.max(0, Math.ceil(a.y - radius - 0.5));
+  const bottom = Math.min(context.canvas.height - 1, Math.floor(b.y + radius - 0.5));
+  context.fillStyle = color;
+  context.beginPath();
+  for (let row = top; row <= bottom; row++) {
+    const y = row + 0.5;
+    const leftY = Math.max(a.y, Math.min(b.y, y - tangentHeight));
+    const rightY = Math.max(a.y, Math.min(b.y, y + tangentHeight));
+    const leftX = dy ? a.x + dx * ((leftY - a.y) / dy) : Math.min(a.x, b.x);
+    const rightX = dy ? a.x + dx * ((rightY - a.y) / dy) : Math.max(a.x, b.x);
+    const left = leftX - Math.sqrt(Math.max(0, radius * radius - (y - leftY) ** 2));
+    const right = rightX + Math.sqrt(Math.max(0, radius * radius - (y - rightY) ** 2));
+    const start = Math.max(0, Math.ceil(left - 0.5));
+    const end = Math.min(context.canvas.width - 1, Math.floor(right - 0.5));
+    if (end >= start) context.rect(start, row, end - start + 1, 1);
+  }
+  context.fill();
+}
+
 function createCanvasTexture(canvas, scaleMode = PIXI.SCALE_MODES.LINEAR) {
   const baseOptions = {
     scaleMode,
@@ -409,7 +488,12 @@ export class SnowTrailStore {
       context.lineCap = "round";
       context.lineJoin = "round";
 
-      if (initializeFromMask && this._canvas) {
+      if (initializeFromMask && (this.type === "snow" || this.type === "snowstorm")) {
+        if (this._hasContent) {
+          context.fillStyle = encodeTrailTimestampUnits(this.refillClockAt(tick));
+          context.fillRect(0, 0, canvas.width, canvas.height);
+        }
+      } else if (initializeFromMask && this._canvas) {
         context.save();
         context.globalCompositeOperation = "source-over";
         context.drawImage(this._canvas, 0, 0);
@@ -519,13 +603,16 @@ export class SnowTrailStore {
       context.globalCompositeOperation = "source-over";
       context.lineCap = "round";
       context.lineJoin = "round";
-      stroke(context, widthPx * 2.75, "rgba(255,255,255,0.032)");
-      stroke(context, widthPx * 2.42, "rgba(255,255,255,0.070)");
-      stroke(context, widthPx * 2.06, "rgba(255,255,255,0.135)");
-      stroke(context, widthPx * 1.68, "rgba(255,255,255,0.255)");
-      stroke(context, widthPx * 1.3, "rgba(255,255,255,0.440)");
-      stroke(context, widthPx * 1.02, "rgba(255,255,255,0.720)");
-      stroke(context, widthPx * 0.84, "rgba(255,255,255,0.960)");
+      const snow = this.type === "snow" || this.type === "snowstorm";
+      if (!snow || !paintSnowTrail(context, p0, p1, widthPx)) {
+        stroke(context, widthPx * 2.75, "rgba(255,255,255,0.032)");
+        stroke(context, widthPx * 2.42, "rgba(255,255,255,0.070)");
+        stroke(context, widthPx * 2.06, "rgba(255,255,255,0.135)");
+        stroke(context, widthPx * 1.68, "rgba(255,255,255,0.255)");
+        stroke(context, widthPx * 1.3, "rgba(255,255,255,0.440)");
+        stroke(context, widthPx * 1.02, "rgba(255,255,255,0.720)");
+        stroke(context, widthPx * 0.84, "rgba(255,255,255,0.960)");
+      }
       context.restore();
       this._dirty = true;
       const stampedTick = normalizeTrailTick(tick);
@@ -544,7 +631,9 @@ export class SnowTrailStore {
         const stampUnits =
           (((this.refillClockAt(tick) - ageUnits) % TRAIL_REFILL_TIME_CYCLE_UNITS) + TRAIL_REFILL_TIME_CYCLE_UNITS) %
           TRAIL_REFILL_TIME_CYCLE_UNITS;
-        stroke(ageContext, widthPx * 3.05, encodeTrailTimestampUnits(stampUnits));
+        const color = encodeTrailTimestampUnits(stampUnits);
+        if (snow) stampSnowTrailTime(ageContext, p0, p1, widthPx * 1.525, color);
+        else stroke(ageContext, widthPx * 3.05, color);
         ageContext.restore();
         this._ageDirty = true;
       }

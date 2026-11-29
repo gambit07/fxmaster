@@ -2,7 +2,6 @@ import { packageId } from "./constants.js";
 import { invalidateEffectStackCache } from "./common/effect-stack.js";
 import { fxmDocumentId } from "./utils/foundry-public.js";
 import { logger } from "./logger.js";
-import { clearTokenRulerGridHighlights } from "./utils/compat.js";
 
 const LEGACY_CLEANUP_VERSION = 1;
 
@@ -27,6 +26,7 @@ const LEGACY_USER_FLAG_KEYS = Object.freeze([
 export function registerSettings() {
   game.settings.register(packageId, "enable", {
     name: "FXMASTER.Common.EnableEffects",
+    hint: "FXMASTER.Common.EnableEffectsHint",
     default: true,
     scope: "client",
     type: Boolean,
@@ -44,27 +44,15 @@ export function registerSettings() {
     requiresReload: false,
   });
 
-  game.settings.register(packageId, "disableGridMovementHighlighting", {
-    name: "FXMASTER.Settings.DisableGridMovementHighlighting",
-    hint: "FXMASTER.Settings.DisableGridMovementHighlightingHint",
-    default: false,
-    scope: "world",
-    type: Boolean,
-    config: true,
-    requiresReload: false,
-    onChange: (enabled) => {
-      if (enabled) clearTokenRulerGridHighlights();
-    },
-  });
-
   game.settings.register(packageId, "tooltipDirection", {
     name: "FXMASTER.Settings.TooltipDirection",
     hint: "FXMASTER.Settings.TooltipDirectionHint",
-    default: "UP",
+    default: "AUTO",
     scope: "client",
     type: String,
     config: true,
     choices: {
+      AUTO: game.i18n.localize("FXMASTER.Settings.TooltipDirectionChoices.Automatic"),
       UP: game.i18n.localize("FXMASTER.Settings.TooltipDirectionChoices.Top"),
       DOWN: game.i18n.localize("FXMASTER.Settings.TooltipDirectionChoices.Bottom"),
       LEFT: game.i18n.localize("FXMASTER.Settings.TooltipDirectionChoices.Left"),
@@ -84,15 +72,15 @@ export function registerSettings() {
     onChange: () => refreshCompositorGridSetting(),
   });
 
-  game.settings.register(packageId, "displayEffectsOverVision", {
-    name: "FXMASTER.Settings.DisplayEffectsOverVision",
-    hint: "FXMASTER.Settings.DisplayEffectsOverVisionHint",
+  game.settings.register(packageId, "includeFoundryFogInFxStack", {
+    name: "FXMASTER.Settings.IncludeFoundryFogInFxStack",
+    hint: "FXMASTER.Settings.IncludeFoundryFogInFxStackHint",
     default: false,
     scope: "world",
     type: Boolean,
     config: true,
     requiresReload: false,
-    onChange: () => refreshCompositorVisionSetting(),
+    onChange: () => refreshCompositorFogSetting(),
   });
 
   game.settings.register(packageId, "applyRegionBehaviorsToOverheadLevels", {
@@ -195,13 +183,7 @@ export function registerSettings() {
   });
 }
 
-export {
-  applyRegionBehaviorsToOverheadLevels,
-  compositeGridInFxStack,
-  disableGridMovementHighlighting,
-  displayEffectsOverVision,
-  isEnabled,
-} from "./settings-access.js";
+export { applyRegionBehaviorsToOverheadLevels, compositeGridInFxStack, isEnabled } from "./settings-access.js";
 export { migrateDirectionConventionData } from "./migrations/direction-convention.js";
 export { migrateParameterRangeData } from "./migrations/parameter-ranges.js";
 
@@ -394,16 +376,16 @@ function refreshCompositorGridSetting() {
 }
 
 /**
- * Refresh compositor output after the visibility presentation setting changes.
+ * Refresh compositor output after the native fog compositing setting changes.
  *
  * @returns {void}
  * @private
  */
-function refreshCompositorVisionSetting() {
+function refreshCompositorFogSetting() {
   try {
     invalidateEffectStackCache();
     const compositor = CONFIG?.fxmaster?.getGlobalEffectsCompositor?.();
-    compositor?.syncVisionPresentationSetting?.();
+    compositor?.syncFogCompositingSetting?.();
     compositor?.renderFrame?.();
   } catch (err) {
     logger.debug("FXMaster:", err);

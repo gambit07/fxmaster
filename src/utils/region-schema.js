@@ -1,15 +1,17 @@
-import { compressNormalizedRangeValue } from "../common/effect-parameter-normalization.js";
+import { rangeInputConfig } from "../common/effect-parameter-normalization.js";
 import { isPlainObject } from "./object.js";
 
 /**
- * Expand a Region behavior numeric field range enough to accept legacy stored values before world migrations run.
+ * Keep previously stored numbers valid when a Region control uses different display bounds or increments.
  *
  * @param {object} options
  * @param {object|null|undefined} parameterConfig
  * @returns {object}
  */
 export function applyLegacyRangeTolerance(options, parameterConfig) {
-  if (!isPlainObject(options) || !parameterConfig?.__fxmInternalRange) return options;
+  if (!isPlainObject(options)) return options;
+  if (Number.isFinite(parameterConfig?.legacyMax)) options.max = Math.max(options.max, parameterConfig.legacyMax);
+  if (!parameterConfig?.__fxmInternalRange) return options;
 
   const internal = parameterConfig.__fxmInternalRange;
   const internalMin = Number(internal.min);
@@ -34,39 +36,25 @@ export function applyLegacyRangeTolerance(options, parameterConfig) {
   if (Number.isFinite(internalDecimals) && internalDecimals >= 0) {
     options.decimals = Number.isFinite(optionDecimals) ? Math.max(optionDecimals, internalDecimals) : internalDecimals;
   }
+  /** The picker enforces grid-space steps. Rounding stored fractions here loses physical precision. */
+  if (parameterConfig.displayInGridSpaces) delete options.step;
 
   return options;
 }
 
 /**
- * Convert an out-of-band legacy internal value for display in a normalized Region slider. Values already inside the public UI range are left untouched because they are valid normalized values.
+ * Return the value displayed by a Region range control for an authored option.
  *
  * @param {object|null|undefined} parameterConfig
  * @param {unknown} value
  * @returns {unknown}
  */
 export function normalizeRegionRangeInputValue(parameterConfig, value) {
-  if (!parameterConfig?.__fxmInternalRange || value === null || value === undefined || value === "") {
-    return value;
-  }
-  const raw = Number(value);
-  if (!Number.isFinite(raw)) return value;
-
-  const uiMin = Number(parameterConfig.min ?? 0);
-  const uiMax = Number(parameterConfig.max ?? 1);
-  const internalMin = Number(parameterConfig.__fxmInternalRange.min);
-  const internalMax = Number(parameterConfig.__fxmInternalRange.max);
-  if (![uiMin, uiMax, internalMin, internalMax].every(Number.isFinite)) return raw;
-
-  const epsilon = 1e-9;
-  const outsideUiRange = raw < uiMin - epsilon || raw > uiMax + epsilon;
-  const insideInternalRange =
-    raw >= Math.min(internalMin, internalMax) - epsilon && raw <= Math.max(internalMin, internalMax) + epsilon;
-  return outsideUiRange && insideInternalRange ? compressNormalizedRangeValue(parameterConfig, raw) : raw;
+  return parameterConfig ? rangeInputConfig(parameterConfig, value).value : value;
 }
 
 /**
- * NumberField which keeps a legacy-tolerant validation range while presenting the public normalized range to Foundry's range-picker. The range-picker captures min/max/step in its constructor, so changing attributes after render is too late on Foundry V14.
+ * Supply display bounds when Foundry constructs a range-picker while validating the underlying stored number.
  */
 export class NormalizedRegionNumberField extends foundry.data.fields.NumberField {
   /**
@@ -82,15 +70,10 @@ export class NormalizedRegionNumberField extends foundry.data.fields.NumberField
   /** @override */
   _toInput(config = {}) {
     const parameter = this.fxmParameterConfig;
-    if (!parameter?.__fxmInternalRange) return super._toInput(config);
-
-    const normalizedConfig = { ...config };
-    if (parameter.min !== undefined) normalizedConfig.min = parameter.min;
-    if (parameter.max !== undefined) normalizedConfig.max = parameter.max;
-    if (parameter.step !== undefined) normalizedConfig.step = parameter.step;
-    if (normalizedConfig.value === undefined) normalizedConfig.value = this.getInitialValue({});
-    normalizedConfig.value = normalizeRegionRangeInputValue(parameter, normalizedConfig.value);
-    return super._toInput(normalizedConfig);
+    if (!parameter) return super._toInput(config);
+    const stored = config.value === undefined ? this.getInitialValue({}) : config.value;
+    const range = rangeInputConfig(parameter, stored);
+    return super._toInput({ ...config, ...range, dataset: { ...config.dataset, ...range.dataset } });
   }
 }
 
@@ -102,7 +85,9 @@ export class NormalizedRegionNumberField extends foundry.data.fields.NumberField
  * @returns {foundry.data.fields.NumberField}
  */
 export function createRegionNumberField(options, parameterConfig = null) {
-  if (!parameterConfig?.__fxmInternalRange) return new foundry.data.fields.NumberField(options);
+  if (!parameterConfig?.__fxmInternalRange && parameterConfig?.legacyMax === undefined) {
+    return new foundry.data.fields.NumberField(options);
+  }
   return new NormalizedRegionNumberField(options, {}, parameterConfig);
 }
 
@@ -128,12 +113,13 @@ export function configureNormalizedRegionRangeInputs(form, effectDatabase) {
         form.querySelector?.(`[name="system.${type}_${parameter}"]`);
       if (!input) continue;
 
+      const bounds = config.displayInGridSpaces ? config.__fxmInternalRange : config;
       const targets = [input, ...(input.querySelectorAll?.("input") ?? [])];
       for (const target of targets) {
         if (typeof target?.setAttribute !== "function") continue;
-        if (config.min !== undefined) target.setAttribute("min", String(config.min));
-        if (config.max !== undefined) target.setAttribute("max", String(config.max));
-        if (config.step !== undefined) target.setAttribute("step", String(config.step));
+        if (bounds.min !== undefined) target.setAttribute("min", String(bounds.min));
+        if (bounds.max !== undefined) target.setAttribute("max", String(bounds.max));
+        if (bounds.step !== undefined) target.setAttribute("step", String(bounds.step));
       }
     }
   }
@@ -151,12 +137,147 @@ export class RegionSoundSelectionField extends foundry.data.fields.SetField {
   _toInput(config = {}) {
     const current = Array.from(config.value ?? []);
     const provider = CONFIG?.fxmaster?.collectSoundFxManualSoundChoices;
-    const choices = typeof provider === "function" ? provider(this.fxmKind, this.fxmEffectType, current) : [];
+    const scope = config.model?.parent;
+    const choices = scope && provider ? provider(this.fxmKind, this.fxmEffectType, current, scope) : [];
     const options = Array.from(choices ?? [], (choice) => ({ ...choice }));
     const known = new Set(options.map((choice) => choice.value));
     for (const value of current) {
       if (!known.has(value)) options.push({ value, label: String(value), selected: true });
     }
-    return super._toInput({ ...config, options });
+    const input = super._toInput({ ...config, options });
+    if (!scope && provider) input.dataset.fxmRegionSoundScope = "";
+    return input;
   }
+}
+
+/** V13 omits the model in its form template. A rule edit can also refresh just these controls on either build. */
+export function configureRegionSoundScope(form, behavior, refresh = false) {
+  const selector = refresh
+    ? 'multi-select[name^="system."][name$="_soundFxManualSoundIds"]'
+    : "[data-fxm-region-sound-scope]";
+  for (const input of form.querySelectorAll(selector)) {
+    const key = input.name.slice("system.".length);
+    const field = behavior.system.schema.fields[key];
+    const value = refresh ? input.value : behavior.system[key];
+    const scoped = field.toInput({
+      model: behavior,
+      name: input.name,
+      value,
+      localize: true,
+      disabled: input.disabled,
+    });
+    if (input.id) scoped.id = input.id;
+    input.replaceWith(scoped);
+  }
+}
+
+/** Create fresh Region fields for one effect parameter definition. */
+export function createRegionEffectParameterSchema(type, parameters, pipeline) {
+  const schema = {};
+  for (const [param, cfg] of Object.entries(parameters)) {
+    if (cfg?.sceneOnly) continue;
+    let FieldClass = foundry.data.fields.StringField;
+    const opts = {
+      required: false,
+      nullable: true,
+      initial: cfg.value,
+      label: cfg.label,
+    };
+
+    if (cfg.type === "range" || cfg.type === "number") {
+      FieldClass = foundry.data.fields.NumberField;
+      if (cfg.min !== undefined) opts.min = cfg.min;
+      if (cfg.max !== undefined) opts.max = cfg.max;
+      if (cfg.step !== undefined) opts.step = cfg.step;
+      applyLegacyRangeTolerance(opts, cfg);
+    } else if (cfg.type === "range-dual") {
+      schema[`${type}_${param}_min`] = new foundry.data.fields.StringField({
+        required: false,
+        nullable: true,
+        initial: String(cfg.value?.min ?? cfg.min ?? 0),
+        label: cfg.minLabel ?? cfg.label,
+        localize: true,
+      });
+      schema[`${type}_${param}_max`] = new foundry.data.fields.StringField({
+        required: false,
+        nullable: true,
+        initial: String(cfg.value?.max ?? cfg.max ?? 1),
+        label: cfg.maxLabel ?? cfg.label,
+        localize: true,
+      });
+      continue;
+    } else if (cfg.type === "color") {
+      FieldClass = foundry.data.fields.ColorField;
+      Object.assign(opts, { initial: cfg.value.value });
+    }
+
+    if (cfg.type === "color") {
+      schema[`${type}_${param}_apply`] = new foundry.data.fields.BooleanField({
+        required: false,
+        initial: Boolean(cfg.value?.apply),
+        label: "FXMASTER.Params.Tint",
+        localize: true,
+      });
+
+      schema[`${type}_${param}`] = new foundry.data.fields.ColorField({
+        required: false,
+        nullable: true,
+        initial: cfg.value?.value ?? "#ffffff",
+        label: cfg.label,
+      });
+      continue;
+    } else if (cfg.type === "boolean" || cfg.type === "checkbox") {
+      FieldClass = foundry.data.fields.BooleanField;
+      opts.nullable = false;
+      opts.initial = !!cfg.value;
+    } else if (cfg.type === "multi-select") {
+      if (param === "soundFxManualSoundIds") {
+        schema[`${type}_${param}`] = new RegionSoundSelectionField(pipeline, type, {
+          required: false,
+          nullable: true,
+          initial: cfg.value,
+          label: cfg.label,
+          localize: true,
+        });
+        continue;
+      }
+      const elementField = new foundry.data.fields.StringField({
+        required: false,
+        choices: cfg.options ?? {},
+        label: cfg.label,
+        localize: true,
+      });
+      schema[`${type}_${param}`] = new foundry.data.fields.SetField(elementField, {
+        required: false,
+        nullable: true,
+        initial: cfg.value,
+        label: cfg.label,
+        localize: true,
+      });
+      continue;
+    } else if (cfg.type === "select") {
+      schema[`${type}_${param}`] = new foundry.data.fields.StringField({
+        required: false,
+        nullable: true,
+        initial: cfg.value,
+        choices: cfg.options ?? {},
+        label: cfg.label,
+        localize: true,
+      });
+      continue;
+    } else if (cfg.type === "number-infinity") {
+      schema[`${type}_${param}`] = new foundry.data.fields.StringField({
+        required: false,
+        nullable: true,
+        initial: "",
+        label: cfg.label,
+        localize: true,
+      });
+      continue;
+    }
+
+    schema[`${type}_${param}`] =
+      FieldClass === foundry.data.fields.NumberField ? createRegionNumberField(opts, cfg) : new FieldClass(opts);
+  }
+  return schema;
 }

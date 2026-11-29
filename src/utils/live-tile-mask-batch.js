@@ -1,6 +1,8 @@
+import { hasStandardNativeMeshMethods } from "./native-render-state.js";
+import { renderTexturePass, markRenderTexturePassFailure } from "./render-texture-pass.js";
 import { logger } from "../logger.js";
 
-/** Submit compatible live tile meshes together while preserving their shader and transform updates. */
+/** Submit compatible live tile meshes together with their current canvas transforms and occlusion coordinates. */
 export class LiveTileMaskBatch {
   constructor() {
     this.container = new PIXI.Container();
@@ -11,11 +13,36 @@ export class LiveTileMaskBatch {
   }
 
   /**
+   * Check native mesh eligibility without excluding adjacent compatible meshes.
+   * @param {PIXI.DisplayObject} mesh
+   * @param {PIXI.RenderTexture} target
+   * @returns {boolean}
+   */
+  canRenderMesh(mesh, target) {
+    const Mesh = foundry?.canvas?.primary?.PrimarySpriteMesh;
+    const Shader = foundry?.canvas?.rendering?.shaders?.PrimaryBaseSamplerShader;
+    return !!(
+      Mesh &&
+      Shader &&
+      mesh?.constructor === Mesh &&
+      !mesh.destroyed &&
+      mesh.texture?.valid &&
+      mesh.shader?.constructor === Shader &&
+      mesh.pluginName === mesh.shader.pluginName &&
+      !mesh.children.length &&
+      !mesh.mask &&
+      !mesh.filters?.length &&
+      hasStandardNativeMeshMethods(mesh, true) &&
+      mesh.texture.baseTexture !== target?.baseTexture
+    );
+  }
+
+  /**
    * Render an ordered group, returning null when individual submissions are required.
    * @param {PIXI.Renderer} renderer
    * @param {PIXI.RenderTexture} target
    * @param {PIXI.DisplayObject[]} meshes
-   * @param {{ transform: PIXI.Matrix, clear: boolean, blendMode: number }} options
+   * @param {{ transform: PIXI.Matrix|null, clear: boolean, blendMode: number }} options
    * @returns {boolean|null}
    */
   render(renderer, target, meshes, { transform, clear, blendMode }) {
@@ -24,24 +51,9 @@ export class LiveTileMaskBatch {
     if (!target?.baseTexture?.valid || target.destroyed || target.baseTexture.destroyed) return null;
     if (meshes.length < 2) return null;
 
-    const Mesh = foundry?.canvas?.primary?.PrimarySpriteMesh;
-    const Shader = foundry?.canvas?.rendering?.shaders?.PrimaryBaseSamplerShader;
-    if (!Mesh || !Shader) return null;
     const seen = new Set();
     for (const mesh of meshes) {
-      if (mesh?.constructor !== Mesh || mesh.destroyed || !mesh.texture?.valid || seen.has(mesh)) return null;
-      if (mesh.shader?.constructor !== Shader || mesh.pluginName !== mesh.shader.pluginName) return null;
-      if (
-        mesh.children.length ||
-        mesh.mask ||
-        mesh.filters?.length ||
-        mesh.render !== PIXI.Container.prototype.render ||
-        mesh.updateTransform !== Mesh.prototype.updateTransform ||
-        mesh._render !== Mesh.prototype._render ||
-        mesh._updateBatchData !== Mesh.prototype._updateBatchData
-      )
-        return null;
-      if (mesh.texture.baseTexture === target.baseTexture) return null;
+      if (seen.has(mesh) || !this.canRenderMesh(mesh, target)) return null;
       seen.add(mesh);
     }
 
@@ -50,7 +62,12 @@ export class LiveTileMaskBatch {
     this.rendered = false;
 
     try {
-      renderer.render(this.container, { renderTexture: target, clear, transform, skipUpdateTransform: false });
+      renderTexturePass(renderer, this.container, {
+        renderTexture: target,
+        clear,
+        transform,
+        skipUpdateTransform: true,
+      });
       return this.rendered;
     } finally {
       this.meshes = null;
@@ -58,7 +75,7 @@ export class LiveTileMaskBatch {
   }
 
   /**
-   * Render each live mesh with independent root transforms and its original parent restored.
+   * Render each live mesh without changing the canvas coordinates used by its occlusion shader.
    * @param {PIXI.Renderer} renderer
    * @returns {void}
    * @private
@@ -68,15 +85,10 @@ export class LiveTileMaskBatch {
       const previousBlendMode = mesh.blendMode;
       try {
         mesh.blendMode = this.blendMode;
-        const parent = mesh.enableTempParent();
-        try {
-          mesh.updateTransform();
-        } finally {
-          mesh.disableTempParent(parent);
-        }
         mesh.render(renderer);
         this.rendered = true;
       } catch (error) {
+        markRenderTexturePassFailure(renderer);
         logger.debug("FXMaster:", error);
         renderer.batch.flush();
       } finally {

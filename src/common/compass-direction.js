@@ -137,8 +137,9 @@ export function updateCompassDirectionOutput(input, root = input?.closest?.("for
   const compass = directionDegreesToCompass(input?.value);
   if (!compass) return "";
 
+  const labelText = game.i18n.localize(`FXMASTER.Compass.${compass}`);
   input.dataset.fxmCompassDirection = "true";
-  input.setAttribute?.("aria-valuetext", `${input.value}°, ${compass}`);
+  input.setAttribute?.("aria-valuetext", `${input.value}°, ${labelText}`);
 
   const label = findDirectionLabel(input, root);
   if (!label) return compass;
@@ -165,7 +166,7 @@ export function updateCompassDirectionOutput(input, root = input?.closest?.("for
     suffix.replaceChildren(icon, value);
   }
 
-  value.textContent = compass;
+  value.textContent = labelText;
   return compass;
 }
 

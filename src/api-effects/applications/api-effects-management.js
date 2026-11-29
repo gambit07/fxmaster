@@ -92,6 +92,7 @@ export class ApiEffectsManagement extends FXMasterBaseFormV2 {
   static PARTS = [
     {
       template: "modules/fxmaster/templates/api-effects-management.hbs",
+      scrollable: [".fxmaster-management-rows"],
     },
   ];
 
@@ -207,7 +208,7 @@ export class ApiEffectsManagement extends FXMasterBaseFormV2 {
 
     await new Promise((r) => requestAnimationFrame(r));
 
-    const element = this.element?.[0] ?? this.element ?? null;
+    const element = this.element ?? null;
     if (!element || element.isConnected === false) return;
 
     const next = {};
@@ -217,7 +218,7 @@ export class ApiEffectsManagement extends FXMasterBaseFormV2 {
     if (!Object.keys(next).length) return;
 
     try {
-      const liveElement = this.element?.[0] ?? this.element ?? null;
+      const liveElement = this.element ?? null;
       if (!liveElement || liveElement.isConnected === false) return;
       await this.setPosition(next);
     } catch (err) {

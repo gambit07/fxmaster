@@ -22,7 +22,6 @@
 
 .fxmaster-filters-header,
 .fxmaster-filters-row,
-.fxmaster-api-effects-header,
 .fxmaster-api-effects-row,
 .fxmaster-particles-group,
 .fxmaster-particles-row {
@@ -37,7 +36,6 @@
 }
 
 .fxmaster-filters-header,
-.fxmaster-api-effects-header,
 .fxmaster-particles-group {
   font-weight: bold;
   border-bottom: 2px solid var(--color-border-dark-2);
@@ -257,7 +255,7 @@
   line-height: 1;
 }
 
-.fxmaster-param-title[data-tooltip],
+.fxmaster-param-title:is([data-tooltip], [data-tooltip-text]),
 .fxmaster-param-label[data-tooltip],
 .fxmaster-api-effect-editor label[data-tooltip] {
   cursor: help;
@@ -641,45 +639,149 @@
   color: var(--color-text-light-6);
 }
 
-.region-behavior-config .behavior-settings {
-  display: none;
-  margin-left: 1.5em;
-  border-left: 2px solid var(--color-border);
-  padding-left: 0.5em;
-}
-.region-behavior-config .behavior-header {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  cursor: pointer;
-  font-weight: bold;
-}
-.region-behavior-config .behavior-header > .fxmaster-region-effect-name {
-  display: flex;
-  flex: 1 1 0;
-  align-items: center;
-  gap: 0.5rem;
-  width: auto;
+.fxmaster-region-effects {
+  container-type: inline-size;
   min-width: 0;
-  max-width: none;
-  white-space: normal;
-}
-.region-behavior-config .behavior-header > .form-fields {
-  flex: 0 0 auto;
-  flex-wrap: nowrap;
-  width: auto;
-  margin-inline-start: auto;
-  justify-content: flex-end;
 }
 
-.region-behavior-config .behavior-header:has(input[type="checkbox"]:checked) ~ .behavior-settings {
+.fxmaster-region-effect {
+  min-width: 0;
+  border: var(--fxmaster-border);
+  border-radius: var(--fxmaster-radius);
+}
+
+.fxmaster-region-effect:has(> .open) {
+  border-color: var(--color-warm-2);
+}
+
+.fxmaster-region-effect > :is(.fxmaster-filters-row, .fxmaster-particles-row) {
+  gap: 0.5rem;
+}
+
+.fxmaster-region-effect .fxmaster-region-disclosure {
   display: flex;
+  justify-content: flex-start;
+  height: auto;
+  min-height: 2rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
 }
 
-@media (max-width: 640px) {
-  .region-behavior-config .behavior-settings {
-    margin-left: 0.75em;
-  }
+.fxmaster-region-disclosure .fxmaster-collapse-arrow {
+  position: static;
+  margin-inline-start: auto;
+  padding-inline: 0.25rem;
+}
+
+.fxmaster-region-power {
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.fxmaster-region-power:has(:checked) {
+  background-color: var(--color-warm-2);
+  border-color: var(--color-warm-3);
+  color: white;
+}
+
+.fxmaster-region-power > input[type="checkbox"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+.fxmaster-region-power:has(:focus-visible),
+.fxmaster-region-effect .fxmaster-region-disclosure:focus-visible {
+  outline: 2px solid var(--color-warm-3);
+  outline-offset: 1px;
+}
+
+.fxmaster-region-power:has(:disabled),
+.fxmaster-region-placement-row .fxmaster-placement-toggle:has(:disabled),
+.fxmaster-region-switch-field .fxm-switch:has(:disabled) {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.fxmaster-region-effect[hidden],
+.fxmaster-region-panel[hidden] {
+  display: none;
+}
+
+.fxmaster-region-effect .fxmaster-region-panel {
+  padding: 0.75rem;
+  grid-template-columns: minmax(0, 1fr);
+  border-top: var(--fxmaster-border);
+}
+
+.fxmaster-region-panel > .form-group {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+}
+
+.fxmaster-region-panel .form-group[hidden] {
+  display: none;
+}
+
+.fxmaster-region-panel > .form-group > .form-fields {
+  width: 100%;
+  min-width: 0;
+}
+
+.fxmaster-region-panel > .fxmaster-region-switch-field {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.fxmaster-region-panel .fxmaster-region-switch-field > .form-fields {
+  justify-content: end;
+}
+
+/** Native labels contain inline compass bearings and duration readouts. */
+.fxmaster-region-panel .form-group > label.fxmaster-param-title {
+  display: block;
+  min-width: 0;
+  text-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+.fxmaster-region-panel .fxmaster-direction-compass,
+.fxmaster-region-panel .fxmaster-minute-label-output {
+  vertical-align: middle;
+}
+
+.fxmaster-region-placement-row {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.fxmaster-region-placement-row > .form-group {
+  flex: 1 1 8.25rem;
+  margin: 0;
+}
+
+/** Wrap placement controls to keep full labels visible in narrow region sheets. */
+.fxmaster-region-placement-row .fxmaster-placement-toggle-label--full {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.fxmaster-region-placement-row :is(.fxmaster-placement-toggle-label--short, .fxmaster-placement-toggle-compact) {
+  display: none;
 }
 
 .region-behavior-config .fxmaster-darkness-activation-group {
@@ -692,26 +794,6 @@
   flex: 1 1 auto;
   min-width: 0;
   white-space: nowrap;
-}
-
-.region-behavior-config .form-group:has(input[name$="_darknessActivationEnabled"]) {
-  flex-wrap: nowrap;
-  align-items: center;
-}
-
-.region-behavior-config .form-group:has(input[name$="_darknessActivationEnabled"]) > label {
-  flex: 1 1 auto;
-  width: auto;
-  max-width: none;
-  min-width: max-content;
-  white-space: nowrap;
-}
-
-.region-behavior-config .form-group:has(input[name$="_darknessActivationEnabled"]) .form-fields {
-  flex: 0 0 auto;
-  width: auto;
-  margin-left: auto;
-  justify-content: flex-end;
 }
 
 .region-behavior-config .fxmaster-darkness-activation-input {
@@ -860,22 +942,46 @@
   border-radius: 4px;
 }
 
-.fxmaster-api-effects-container {
+.fxmaster-management-list {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
-  gap: 0.35rem;
+  min-height: 0;
+  overflow: hidden;
 }
 
-.fxmaster-api-effects-header {
-  gap: 0.75rem;
+.fxmaster-management-header {
+  flex: none;
+  padding: 0.25rem 0.5rem;
+  border-bottom: 1px solid var(--color-border-light-secondary);
+  font-weight: 600;
+  overflow: hidden;
+  scrollbar-gutter: stable;
 }
 
-.fxmaster-api-effects-col {
-  font-size: 0.85em;
-  opacity: 0.9;
+.fxmaster-management-rows {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: inherit;
+  min-height: 0;
+  overflow: hidden auto;
+  scrollbar-gutter: stable;
 }
 
+.fxmaster-management-rows > * {
+  flex-shrink: 0;
+}
+
+.fxmaster-api-effects-container {
+  max-height: var(--fxmaster-max-height);
+  gap: 0.25rem;
+}
+
+.fxmaster-api-effects-header,
 .fxmaster-api-effects-row {
+  display: flex;
+  align-items: center;
   gap: 0.75rem;
 }
 
@@ -955,24 +1061,6 @@
 .fxmaster-api-effects-empty {
   padding: 0.5rem;
   opacity: 0.85;
-}
-
-.fxmaster-api-effects-container {
-  max-height: var(--fxmaster-max-height);
-  overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-}
-
-.fxmaster-api-effects-header {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-}
-
-.fxmaster-api-effects-col {
-  font-weight: bold;
 }
 
 .fxmaster-api-effects-col.kind,
@@ -1129,12 +1217,11 @@
 
 .fxmaster-api-effects-col.effect,
 .fxmaster-api-effects-effect {
-  flex: 1 1 0;
-  min-width: 14rem;
+  flex: 1 1 14rem;
+  min-width: 0;
 }
 
 .fxmaster-api-effects-effect {
-  min-width: 14rem;
   overflow: hidden;
 }
 
@@ -1151,8 +1238,8 @@
 
 .fxmaster-api-effects-col.source,
 .fxmaster-api-effects-source {
-  flex: 0 0 8rem;
-  min-width: 8rem;
+  flex: 0 1 8rem;
+  min-width: 0;
 }
 
 .fxmaster-api-effects-col.name,
@@ -1628,6 +1715,11 @@
   margin-bottom: 0.35rem;
 }
 
+.fxmaster-tile-restriction-controls .fxmaster-tile-restriction-row > .hint {
+  flex: 0 0 100%;
+  margin-left: 0;
+}
+
 .fxmaster-tile-restriction-controls .fxmaster-tile-restriction-row > label {
   flex: 1 1 auto;
   width: auto;
@@ -1641,11 +1733,6 @@
   flex: 0 0 auto;
   width: auto;
   min-width: auto;
-}
-
-.fxmaster-tile-restriction-controls .fxmaster-tile-restriction-row > .hint {
-  flex: 0 0 100%;
-  margin-left: 0;
 }
 
 body.detached .fxmaster-detached-fit,

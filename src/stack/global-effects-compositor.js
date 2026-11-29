@@ -1,3 +1,7 @@
+import { displayObjectHasVisiblePixels, resolveLiveSurfaceDisplayObject } from "../utils/canvas-helpers.js";
+import { tokenIsDirectlyHovered } from "../utils/token-helpers.js";
+import { getRenderedOcclusionState, getRenderedHoverFadeState } from "../utils/native-render-state.js";
+import { getLevelArtworkWorldPlacement } from "../utils/level-artwork.js";
 import { FOUNDRY_GRID_STACK_UID, getOrderedEnabledEffectRenderRows } from "../common/effect-stack.js";
 import { FilterEffectsSceneManager } from "../filter-effects/filter-effects-scene-manager.js";
 import { FILTER_PRESENTATION_PASSES } from "../filter-effects/mixins/filter.js";
@@ -5,14 +9,22 @@ import { SceneMaskManager } from "../common/base-effects-scene-manager.js";
 import {
   applyRegionBehaviorsToOverheadLevels,
   compositeGridInFxStack,
-  displayEffectsOverVision,
+  includeFoundryFogInFxStack,
   isEnabled,
 } from "../settings-access.js";
 import { logger } from "../logger.js";
 import { renderTextureMatches } from "../utils/render-textures.js";
 import { TextureMaskRestore } from "../utils/texture-mask-restore.js";
 import { SceneMaskPass } from "../utils/scene-mask-pass.js";
+import { SurfaceContentPlan } from "../utils/surface-content-plan.js";
 import { SurfaceMaskReuse } from "../utils/surface-mask-reuse.js";
+import { WeatherMaskReuse } from "../utils/weather-mask-reuse.js";
+import { PrimaryFramePass } from "./primary-frame-pass.js";
+import {
+  getRenderTexturePassFailureRevision,
+  markRenderTexturePassFailure,
+  renderTexturePass,
+} from "../utils/render-texture-pass.js";
 import { packageId } from "../constants.js";
 import {
   computeRegionGatePass,
@@ -48,7 +60,6 @@ import {
   isDocumentOnCurrentCanvasLevel,
   tokenUpperLevelRevealAllowsBelowTokenMask,
   sceneMaskContainsTokenCenter,
-  resolveDocumentOcclusionElevation,
   safeResolutionForCssArea,
   syncCanvasLiveLevelSurfaceState,
   tileDocumentRestrictsParticles,
@@ -58,7 +69,6 @@ import {
   buildRegionMaskRT,
   documentIncludedInLevel,
   fxmGetDocumentElevationWindow,
-  fxmGetLevelImageCandidates,
   fxmGetLevelImagePaths,
   fxmGetSceneForegroundSourcePath,
   fxmLevelBottom,
@@ -75,10 +85,8 @@ import {
   fxmGetPrimaryCanvasObjects,
   fxmGetPrimaryLevelTextureMeshes,
   fxmGetPrimaryTileMeshes,
-  fxmIsCanvasLevelTexture,
   fxmPrimaryCanvasObjectIsLive,
   fxmLinkedPlaceableFromDisplayObject,
-  fxmGetPublicHoverFadeState,
   fxmUpdateDisplayObjectWorldTransform,
   matrixCacheKey,
   textureContentKey,
@@ -89,15 +97,6 @@ const SUPPRESS_WEATHER = "suppressWeather";
 const SUPPRESS_SCENE_PARTICLES = `${packageId}.suppressSceneParticles`;
 const SUPPRESS_SCENE_FILTERS = `${packageId}.suppressSceneFilters`;
 const ACTIVE_DARKNESS_EPSILON = 1e-4;
-
-/**
- * Return whether native weather occlusion filters can be used for compositor stack passes.
- *
- * @returns {boolean}
- */
-function canUseNativeWeatherOcclusionStackPass() {
-  return Number(globalThis.game?.release?.generation ?? 0) >= 14;
-}
 
 /**
  * Return whether a tile currently contributes a live visible surface on the canvas.
@@ -133,12 +132,10 @@ function tileIsActiveOnCanvasForCompositor(tile, primaryMeshes = null) {
     if (meshVisible !== false && renderable !== false && worldAlpha > 0.001) return true;
     if (!mesh && visible !== false) return true;
 
-    const hoverFade = fxmGetPublicHoverFadeState(mesh, tile);
+    const hoverFade = getRenderedHoverFadeState(mesh, tile);
     if (hoverFade?.faded) return true;
 
-    const fadeOcclusion = Number(
-      mesh?.fadeOcclusion ?? mesh?.shader?.uniforms?.fadeOcclusion ?? hoverFade?.occlusion ?? 0,
-    );
+    const fadeOcclusion = Number(Math.max(getRenderedOcclusionState(mesh)?.fade ?? 0, hoverFade?.occlusion ?? 0));
     if (Number.isFinite(fadeOcclusion) && fadeOcclusion > 0) return true;
   }
 
@@ -202,11 +199,12 @@ function hasActiveForegroundImage() {
  * Render the ordered FXMaster stack into a single post-scene output texture.
  */
 export class GlobalEffectsCompositor {
-  /** Enable same-frame surface-mask reuse during normal rendering. @type {boolean} */
-  /** Stop surface-existence checks at the first matching object. @type {boolean} */
-
   /** @type {GlobalEffectsCompositor|undefined} */
   static #instance;
+
+  /** First native surface per strict Level and the remaining registry scan for this render. */
+  #strictSurfaceSearch = null;
+  #strictTileContent = new SurfaceContentPlan();
 
   /**
    * Return the shared compositor singleton.
@@ -221,6 +219,7 @@ export class GlobalEffectsCompositor {
   constructor() {
     this.layer = null;
     this._baseRT = null;
+    this._primaryFrameBackupRT = null;
     this._rtA = null;
     this._rtB = null;
     this._foregroundMaskRT = null;
@@ -245,6 +244,9 @@ export class GlobalEffectsCompositor {
     this._surfaceMaskRenderList = null;
     this._primaryCaptureRenderList = null;
     this._primaryCaptureObjects = [];
+    this._captureTransformTargets = new Map();
+    this._primaryFramePass = null;
+    this._primaryFrame = null;
     this._renderedVisibilityCaptureRenderList = null;
     this._renderedVisibilityCaptureObjects = [];
     this._surfaceMaskThresholdSprite = null;
@@ -278,7 +280,6 @@ export class GlobalEffectsCompositor {
     this._tileRestoreMask = null;
     this._foregroundMaskSprite = null;
     this._sceneClipMask = null;
-    this._weatherOcclusionFilter = null;
     this._dynamicCoverageSignature = null;
     this._renderFrameSerial = 0;
     this._liveLevelSurfaceStateSyncedFrameSerial = -1;
@@ -295,6 +296,7 @@ export class GlobalEffectsCompositor {
     this._stackRowsFrame = [];
     this._stackRowsIndexFrameCache = new Map();
     this._rowActiveSuppressionRegionsFrameCache = new Map();
+    this._weatherTileSubsetsFrameCache = new Map();
     this._regionShapeKeyFrameCache = null;
     this._displayObjectViewportHitFrameCache = null;
     this._worldViewportBoundsFrameSerial = -1;
@@ -311,6 +313,7 @@ export class GlobalEffectsCompositor {
     this._selectedLevelViewportMatrixKeyFrameSerial = -1;
     this._selectedLevelViewportMatrixKeyFrameValue = null;
     this._surfaceMaskReuse = null;
+    this._weatherMaskReuse = null;
     this._surfaceSourcePathsFrameCache = null;
     this._surfaceSourceReachabilityFrameCache = null;
     this._surfaceTupleSourcePathsFrameCache = null;
@@ -403,7 +406,9 @@ export class GlobalEffectsCompositor {
    * @returns {void}
    */
   attachLayer(layer) {
+    this._weatherMaskReuse?.clear();
     this._sceneFilterStackMasksFailed = false;
+    this.resetPrimaryFrameReuse();
     this.layer = layer ?? null;
     this.#ensureSprites();
     this.#attachDisplayContainer();
@@ -418,7 +423,11 @@ export class GlobalEffectsCompositor {
    */
   detachLayer(layer) {
     if (layer && this.layer && layer !== this.layer) return;
+    this.#strictSurfaceSearch = null;
+    this.#strictTileContent.clear();
+    this._primaryFramePass?.detach();
     this._surfaceMaskReuse?.clear();
+    this._weatherMaskReuse?.clear();
 
     this.#syncCompositedSceneParticleSources([], false);
 
@@ -466,15 +475,10 @@ export class GlobalEffectsCompositor {
     this.#markDisplayParentRenderDirty({ parent: previousAboveDarknessParent, structural: true });
 
     this.layer = null;
+    this._captureTransformTargets.clear();
     this.#restoreLiveGridMeshVisibility();
     this.#destroyRenderTextures();
 
-    try {
-      this._weatherOcclusionFilter?.destroy?.();
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    this._weatherOcclusionFilter = null;
     this._dynamicCoverageSignature = null;
     this._sceneLevelsFrameSerial = -1;
     this._sceneLevelsFrameValue = null;
@@ -489,6 +493,7 @@ export class GlobalEffectsCompositor {
     this._stackRowsFrame = [];
     this._stackRowsIndexFrameCache = new Map();
     this._rowActiveSuppressionRegionsFrameCache = new Map();
+    this._weatherTileSubsetsFrameCache = new Map();
     this._regionShapeKeyFrameCache = null;
     this._displayObjectViewportHitFrameCache = null;
     this._worldViewportBoundsFrameSerial = -1;
@@ -583,7 +588,11 @@ export class GlobalEffectsCompositor {
    * @returns {void}
    */
   renderFrame({ presyncedCoreState = false } = {}) {
+    this._captureTransformTargets.clear();
     if (!this.layer || !isEnabled() || !canvas?.scene || canvas?.loading || !canvas?.ready) {
+      this._weatherMaskReuse?.clear();
+      if (!this._primaryFrame) this._primaryFramePass?.detach();
+      if (this._primaryFrame) this._primaryFrame.skipped = true;
       this.#hideOutput();
       return;
     }
@@ -592,6 +601,9 @@ export class GlobalEffectsCompositor {
 
     const rows = this._collectRenderableRows(canvas.scene);
     if (!rows.length) {
+      this._weatherMaskReuse?.clear();
+      if (!this._primaryFrame) this._primaryFramePass?.detach();
+      if (this._primaryFrame) this._primaryFrame.skipped = true;
       this.#hideOutput();
       return;
     }
@@ -602,15 +614,22 @@ export class GlobalEffectsCompositor {
       return;
     }
 
+    if (!this._primaryFrame && this._preparePrimaryFrameReuse(rows, { presyncedCoreState })) return;
+
     try {
-      this.#syncStageTransforms();
+      if (!this._primaryFrame) this.#syncStageTransforms({ reuseForCapture: presyncedCoreState });
       this.#ensureSprites();
       this.#ensureRenderTextures();
+      if (this._primaryFrame) {
+        this._primaryFrame.backup = this._primaryFrameBackupRT;
+        this._primaryFramePass.copyTo(this._primaryFrame.backup);
+        this._primaryFrame.copied = true;
+      }
       this._aboveDarknessFramePrepared = false;
       this._aboveDarknessContributionRendered = false;
       this._aboveDarknessAccumulatorActive = false;
       this._aboveDarknessFrameTexture = null;
-      if (this.#effectsOverVisionEnabled() || getSceneDarknessLevel(canvas?.scene) <= ACTIVE_DARKNESS_EPSILON) {
+      if (this.#fogCompositingEnabled() || getSceneDarknessLevel(canvas?.scene) <= ACTIVE_DARKNESS_EPSILON) {
         this.#hideAboveDarknessOutput();
       }
       this._renderFrameSerial = (this._renderFrameSerial || 0) + 1;
@@ -629,7 +648,7 @@ export class GlobalEffectsCompositor {
       this._forceGeneratedSceneClipFrame =
         !!canvas?.level && this._hasSelectedLevelParticleRowsFrame && this._hasSceneFilterRowsFrame;
       frameInfo.needsOutputSceneMask =
-        this.#effectsOverVisionEnabled() || rows.some((row) => this.#rowNeedsOutputSceneMask(row));
+        this.#fogCompositingEnabled() || rows.some((row) => this.#rowNeedsOutputSceneMask(row));
       this._foregroundMaskFrameSerial = -1;
       this._foregroundMaskFrameTexture = null;
       this._foregroundVisibleMaskFrameSerial = -1;
@@ -655,7 +674,10 @@ export class GlobalEffectsCompositor {
       if (this.#shouldSyncLevelSurfaceStateForFrame(frameInfo)) {
         this._syncLiveLevelSurfaceState({ presyncedCoreState });
       }
-      this._syncDynamicSceneState(rows, frameInfo, { presyncedCoreState });
+      const particleSchedule = canvas.particleeffects?._particleMaskSchedule;
+      if (!particleSchedule?.consume(this, rows, frameInfo, presyncedCoreState)) {
+        this._syncDynamicSceneState(rows, frameInfo, { presyncedCoreState });
+      }
       this.#syncCompositedSceneParticleSources(rows, true);
 
       const useTransparentParticleOnlyPass =
@@ -672,7 +694,7 @@ export class GlobalEffectsCompositor {
         const previousDisplayState = this.#suspendDisplayOutput();
         let capturedBase = false;
         try {
-          capturedBase = this._captureEnvironment(this._baseRT);
+          capturedBase = this._primaryFrame?.copied || this._captureEnvironment(this._baseRT);
         } finally {
           if (capturedBase) this.#restoreDisplayOutput(previousDisplayState);
         }
@@ -682,19 +704,25 @@ export class GlobalEffectsCompositor {
         }
 
         if (this.#canUseCapturedBaseAsInitialFrame(rows)) {
+          if (this._primaryFrame) this.#blit(this._primaryFrame.backup, this._baseRT, { clear: true });
           current = this._baseRT;
           next = this._rtA;
         } else {
-          this.#blit(this._baseRT, this._rtA, { clear: true });
+          this.#blit(this._primaryFrame?.backup ?? this._baseRT, this._rtA, { clear: true });
         }
       }
 
+      this._captureTransformTargets.clear();
       const needsOutputSceneMask = frameInfo.needsOutputSceneMask;
       const regionLocalPassCache = this.#clearFrameMapProperty("_regionLocalPassFrameCache");
 
       for (let rowIndex = rows.length - 1; rowIndex >= 0; rowIndex--) {
         const row = rows[rowIndex];
         if (this.#rowIsSuppressionOperator(row)) continue;
+        if (row.kind === "fog") {
+          this.#captureFogIntoStackFrame(current);
+          continue;
+        }
         if (this.#rowIsFoundryGrid(row)) {
           this.#captureGridIntoStackFrame(current);
           continue;
@@ -729,7 +757,6 @@ export class GlobalEffectsCompositor {
         const rowInput = current;
         const rowCompositeInput =
           needsRegionCompositeSource || needsRegionOverlayRestoreSource ? rowRestoreSource : rowInput;
-        const useRegionManagedOcclusion = rowScope === "region";
         const rowBaseForRestore = rowCompositeInput ?? current;
 
         let explicitRowOutput = null;
@@ -755,12 +782,7 @@ export class GlobalEffectsCompositor {
           const useCompositorSceneFilterSuppression = this.#rowUsesCompositorSceneFilterSuppression(row);
           const useDirectSceneFilterClip =
             this.#rowUsesDirectSceneFilterClip(row) || useCompositorSceneFilterSuppression;
-          const weatherMaskTexture = this._getRestrictWeatherTilesMaskTexture("filters");
-          const useNativeWeatherOcclusion =
-            canUseNativeWeatherOcclusionStackPass() &&
-            (!wantsBelowTiles || wantsBelowForeground) &&
-            (!useRegionManagedOcclusion || wantsBelowForeground) &&
-            !weatherMaskTexture;
+          const weatherMaskTexture = this._getRestrictWeatherTilesMaskTexture("filters", row);
           const cleanupStackMask = this.#prepareSceneFilterStackMaskForRow(row, filter);
           const cleanupFilterPass = this.#prepareFilterForStackPass(filter, {
             forceSoftMask: wantsBelowTiles && !useDirectSceneFilterClip,
@@ -775,7 +797,6 @@ export class GlobalEffectsCompositor {
               restoreLevelBlockers,
               wantsBelowForeground,
               useCompositorSceneFilterSuppression,
-              useNativeWeatherOcclusion,
               weatherMaskTexture,
             });
             const presentationState = aboveDarknessResult.supported
@@ -797,36 +818,22 @@ export class GlobalEffectsCompositor {
           }
 
           if (applied && selectedSurfaceMaskTexture) {
-            if (useNativeWeatherOcclusion) {
-              this.#blit(rowInput, this._baseRT, { clear: true });
-              const weatherApplied = this.#overlayTextureWithWeatherOcclusion(next, this._baseRT, {
-                clipToScene: useDirectSceneFilterClip,
-                occlusionElevation: this.#resolveOcclusionElevationForRow(row),
-              });
-              if (!weatherApplied) this.#blit(next, this._baseRT, { clear: true });
-            } else {
-              this.#blit(next, this._baseRT, { clear: true });
-            }
+            this.#blit(next, this._baseRT, { clear: true });
             this._compositeSelectedLevelRowOutput(row, this._baseRT, rowInput, next, {
               belowForeground: wantsBelowForeground,
             });
             if (useCompositorSceneFilterSuppression) {
               this.#applyCompositorSceneFilterSuppression(row, rowInput, next);
             }
-            const weatherMaskTexture = this._getRestrictWeatherTilesMaskTexture("filters");
-            if (weatherMaskTexture) this.#eraseTextureFromRenderTexture(weatherMaskTexture, next);
+            const weatherMaskTexture = this._getRestrictWeatherTilesMaskTexture("filters", row);
+            if (weatherMaskTexture) {
+              this.#restoreFromTextureMask(weatherMaskTexture, rowInput, next);
+            }
           } else if (applied && wantsForegroundImageMask && !useRegionLevelDrawOrderComposite) {
             this.#blit(next, this._baseRT, { clear: true });
             this.#blit(rowInput, next, { clear: true });
 
-            if (useNativeWeatherOcclusion) {
-              this.#overlayTextureWithWeatherOcclusion(this._baseRT, next, {
-                clipToScene: useDirectSceneFilterClip,
-                occlusionElevation: this.#resolveOcclusionElevationForRow(row),
-              });
-            } else {
-              this.#blit(this._baseRT, next, { clear: false });
-            }
+            this.#blit(this._baseRT, next, { clear: false });
 
             if (canvas?.level && this.#hasVisibleLevelSurfacesForBelowForeground()) {
               this.#blit(next, this._baseRT, { clear: true });
@@ -834,24 +841,12 @@ export class GlobalEffectsCompositor {
             } else {
               this.#restoreFromTextureMask(this.#getForegroundVisibleMaskTexture(), rowBaseForRestore, next);
             }
-            const weatherMaskTexture = this._getRestrictWeatherTilesMaskTexture("filters");
-            if (weatherMaskTexture) this.#eraseTextureFromRenderTexture(weatherMaskTexture, next);
-          } else if (applied && useNativeWeatherOcclusion) {
-            const weatherMaskTexture = this._getRestrictWeatherTilesMaskTexture("filters");
-
-            outputInCurrent = this.#overlayTextureWithWeatherOcclusion(next, current, {
-              clipToScene: useDirectSceneFilterClip,
-              occlusionElevation: this.#resolveOcclusionElevationForRow(row),
-            });
-
+            const weatherMaskTexture = this._getRestrictWeatherTilesMaskTexture("filters", row);
             if (weatherMaskTexture) {
-              /**
-               * Erasing the FX contribution avoids drawing stale captured roof pixels over V14 hover-transparent Restricts Weather tiles.
-               */
-              this.#eraseTextureFromRenderTexture(weatherMaskTexture, outputInCurrent ? current : next);
+              this.#restoreFromTextureMask(weatherMaskTexture, rowInput, next);
             }
           } else if (applied && weatherMaskTexture) {
-            this.#eraseTextureFromRenderTexture(weatherMaskTexture, next);
+            this.#restoreFromTextureMask(weatherMaskTexture, rowInput, next);
           }
         } else {
           const runtime = particleRuntime;
@@ -878,11 +873,7 @@ export class GlobalEffectsCompositor {
             wantsBelowForeground &&
             this.#hasVisibleForegroundCoverage();
           const useCompositorSceneParticleSuppression = this.#rowUsesCompositorSceneParticleSuppression(row);
-          const weatherMaskTexture = this._getRestrictWeatherTilesMaskTexture("particles");
-          const useNativeWeatherOcclusion =
-            canUseNativeWeatherOcclusionStackPass() &&
-            (!useRegionManagedOcclusion || wantsBelowForeground) &&
-            !weatherMaskTexture;
+          const weatherMaskTexture = this._getRestrictWeatherTilesMaskTexture("particles", row);
           if (presentParticleAboveDarkness) {
             this.#renderAboveDarknessParticleContribution(row, runtime, {
               rowUsesSelectedSurfaceMask,
@@ -939,7 +930,6 @@ export class GlobalEffectsCompositor {
             canvas.particleeffects?.renderStackParticle?.(row.uid, particleRowOutput, {
               clear: false,
               respectBelowTilesMask: !useParticleTileRestore,
-              respectNativeOcclusion: useNativeWeatherOcclusion,
               maskTextureOverride: selectedParticleMaskOverride ?? stackSceneParticleMaskOverride,
             }) ?? false;
           if (applied) explicitRowOutput = particleRowOutput;
@@ -1050,12 +1040,93 @@ export class GlobalEffectsCompositor {
         this.#hideAboveDarknessOutput();
       }
     } catch (err) {
+      if (this._primaryFrame) this._primaryFrame.error = err;
       logger.debug("FXMaster:", err);
       this.#hideOutput();
     } finally {
+      this._captureTransformTargets.clear();
       this._surfaceMaskReuse?.clear();
+      this.#strictSurfaceSearch = null;
       this._surfaceExplicitLevelIdsFrameCache = null;
       this._regionAssignedLevelIdsFrameCache = null;
+    }
+  }
+
+  /** Reset primary-frame eligibility when attaching a scene or switching levels. */
+  resetPrimaryFrameReuse() {
+    const pass = this._primaryFramePass;
+    if (pass?.busy) return;
+    pass?.detach();
+    if (pass) pass.failed = false;
+  }
+
+  /** Prepare the final primary pass after animation updates have completed. */
+  _preparePrimaryFrameReuse(rows, { presyncedCoreState = false } = {}) {
+    const primary = canvas?.primary;
+    const renderer = canvas?.app?.renderer;
+    const key = `${canvas?.scene?.id ?? ""}:${canvas?.level?.id ?? ""}`;
+    if (this._primaryFramePass?.destroyed) this._primaryFramePass = null;
+    const pass = this._primaryFramePass;
+    if (pass && pass.sceneKey !== key) this.resetPrimaryFrameReuse();
+    let eligible =
+      presyncedCoreState &&
+      !pass?.failed &&
+      Number(globalThis.game?.release?.generation ?? 0) >= 14 &&
+      !this.#fogCompositingEnabled() &&
+      primary &&
+      !primary.destroyed &&
+      !primary.displayed &&
+      primary.renderable !== false &&
+      renderer?.context?.webGLVersion === 2 &&
+      typeof renderer.framebuffer?.blit === "function" &&
+      renderer.filter?.defaultFilterStack &&
+      renderer.objectRenderer &&
+      renderer.renderTexture?.bind;
+    for (let object = primary; eligible && object; object = object.parent) {
+      if (object.visible === false || (object.alpha ?? 1) !== 1) eligible = false;
+    }
+    if (!eligible) {
+      if (pass?.enabled || pass?.parent) pass.detach();
+      return false;
+    }
+    try {
+      const activePass = (this._primaryFramePass ??= new PrimaryFramePass((frame) => this._renderPrimaryFrame(frame)));
+      activePass.sceneKey = key;
+      this.#suspendDisplayOutput();
+      const previousParent = this._displayContainer?.parent;
+      if (previousParent) {
+        previousParent.removeChild(this._displayContainer);
+        this.#markDisplayParentRenderDirty({ parent: previousParent, structural: true });
+      }
+      this.#syncCompositedSceneParticleSources(rows, true);
+      activePass.attach(primary);
+      return true;
+    } catch (error) {
+      this._primaryFramePass?.detach();
+      logger.debug("FXMaster:", error);
+      return false;
+    }
+  }
+
+  /** Process the current source once and restore source pixels after an interrupted effect. */
+  _renderPrimaryFrame(frame) {
+    this._primaryFrame = frame;
+    try {
+      this.renderFrame({ presyncedCoreState: true });
+      if (frame.presented || frame.skipped) return true;
+      if (frame.copied) this.#blit(frame.backup, frame.target, { clear: false });
+      return false;
+    } catch (error) {
+      frame.error ??= error;
+      logger.debug("FXMaster:", error);
+      try {
+        if (frame.copied) this.#blit(frame.backup, frame.target, { clear: false });
+      } catch (restoreError) {
+        logger.debug("FXMaster:", restoreError);
+      }
+      return false;
+    } finally {
+      this._primaryFrame = null;
     }
   }
 
@@ -1091,19 +1162,56 @@ export class GlobalEffectsCompositor {
    *
    * Stale ancestor transforms can expose a hard scene-bounds edge during pan.
    *
+   * @param {{ reuseForCapture?: boolean }} [options]
    * @returns {void}
    */
-  #syncStageTransforms() {
+  #syncStageTransforms({ reuseForCapture = false } = {}) {
     const stage = canvas?.stage ?? null;
     if (!stage) return;
 
+    let synchronized = true;
     if (!fxmUpdateDisplayObjectWorldTransform(stage)) {
+      synchronized = false;
       try {
-        stage.updateTransform?.();
+        if (typeof stage.updateTransform === "function") {
+          stage.updateTransform();
+          synchronized = true;
+        }
       } catch (err) {
         logger.debug("FXMaster:", err);
       }
     }
+
+    if (!synchronized || !reuseForCapture) return;
+    for (const target of [canvas?.primary, canvas?.environment, canvas?.rendered]) {
+      const chain = [];
+      if (this.#stageTraversalIncludesCaptureTarget(target, chain)) this._captureTransformTargets.set(target, chain);
+    }
+  }
+
+  /**
+   * Check whether a visible capture target participates in the standard stage transform traversal.
+   *
+   * @param {PIXI.DisplayObject|null|undefined} target
+   * @param {PIXI.DisplayObject[]|null} [chain] Receives the synchronized ancestry when provided.
+   * @returns {boolean}
+   */
+  #stageTraversalIncludesCaptureTarget(target, chain = null) {
+    const stage = canvas?.stage ?? null;
+    if (!stage || !target || target.destroyed) return false;
+    const expected = this._captureTransformTargets.get(target);
+    let depth = 0;
+    for (let current = target; current !== stage; current = current.parent) {
+      if (expected && expected[depth] !== current) return false;
+      if (current.visible === false || current.destroyed) return false;
+      const parent = current.parent;
+      if (!parent || parent.updateTransform !== PIXI.Container.prototype.updateTransform) return false;
+      chain?.push(current);
+      depth++;
+    }
+    if (expected && expected[depth] !== stage) return false;
+    chain?.push(stage);
+    return true;
   }
 
   /**
@@ -1149,6 +1257,7 @@ export class GlobalEffectsCompositor {
    * @returns {void}
    */
   #resetPerFrameCaches(rows) {
+    this.#strictSurfaceSearch = null;
     this._surfaceMaskReuse?.clear();
     this.#clearFrameMapProperty("_upperSurfaceObjectsFrameCache");
     this.#clearFrameMapProperty("_visibleOverlayLevelIdsFrameCache");
@@ -1158,7 +1267,34 @@ export class GlobalEffectsCompositor {
 
     this._stackRowsFrame = rows;
     const indexCache = this.#clearFrameMapProperty("_stackRowsIndexFrameCache");
-    for (let i = 0; i < rows.length; i++) if (rows[i]?.uid) indexCache.set(rows[i].uid, i);
+    let firstSuppressionIndex = rows.length;
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index];
+      if (row?.uid) indexCache.set(row.uid, index);
+      if (index < firstSuppressionIndex && row?.suppressionKind) firstSuppressionIndex = index;
+    }
+    this._firstSuppressionIndexFrame = firstSuppressionIndex;
+
+    const weatherSubsets = this.#clearFrameMapProperty("_weatherTileSubsetsFrameCache");
+    const particleIds = [];
+    const filterIds = [];
+    let particles = { ids: new Set(), key: "" };
+    let filters = particles;
+    for (const row of rows) {
+      if (row.kind === "weather") {
+        if (row.particles) particleIds.push(row.ownerId);
+        if (row.filters) filterIds.push(row.ownerId);
+        continue;
+      }
+      if (row.kind !== "particle" && row.kind !== "filter") continue;
+      if (particles.ids.size !== particleIds.length) {
+        particles = { ids: new Set(particleIds), key: `:${particleIds.join(":")}` };
+      }
+      if (filters.ids.size !== filterIds.length) {
+        filters = { ids: new Set(filterIds), key: `:${filterIds.join(":")}` };
+      }
+      weatherSubsets.set(row.uid, { particles, filters });
+    }
 
     this.#clearFrameMapProperty("_rowActiveSuppressionRegionsFrameCache");
     if (!(this._regionGatePassFrameCache instanceof Map)) this._regionGatePassFrameCache = new Map();
@@ -1349,6 +1485,7 @@ export class GlobalEffectsCompositor {
   #rowHasRenderableRuntime(row) {
     if (!row?.uid) return false;
     if (this.#rowIsSuppressionOperator(row)) return true;
+    if (row.kind === "fog") return includeFoundryFogInFxStack();
     if (this.#rowIsFoundryGrid(row)) return this.#gridCompositingEnabled();
     if (row.kind === "filter" && !this.#filterRuntimeCanRender(this.#resolveFilter(row.uid))) return false;
     if (row.kind === "particle" && !this.#particleRuntimeCanRender(this.#resolveParticleRuntime(row.uid))) return false;
@@ -1378,22 +1515,12 @@ export class GlobalEffectsCompositor {
     return descriptor && typeof descriptor === "object" ? descriptor : null;
   }
 
-  /** Return whether a particle runtime supports Level-aware above-darkness presentation. */
-  #particleSupportsAboveDarknessPresentation(runtime) {
-    const effect = runtime?.fx;
-    return (
-      !!this.#getFilterAboveDarknessPresentationDescriptor(effect) &&
-      typeof effect?.prepareFXMasterPresentationPass === "function"
-    );
-  }
-
   /** Resolve above-darkness particle presentation from the committed runtime options. */
   #rowWantsAboveDarknessParticlePresentation(row, runtime) {
     return (
       row?.kind === "particle" &&
-      this.#particleSupportsAboveDarknessPresentation(runtime) &&
-      (runtime.layerLevel ?? row.layerLevel) === "aboveDarkness" &&
-      !this.#effectsOverVisionEnabled() &&
+      (runtime?.layerLevel ?? row.layerLevel) === "aboveDarkness" &&
+      !this.#fogCompositingEnabled() &&
       getSceneDarknessLevel(canvas?.scene) > ACTIVE_DARKNESS_EPSILON
     );
   }
@@ -1407,7 +1534,7 @@ export class GlobalEffectsCompositor {
    */
   #rowWantsAboveDarknessFilterPresentation(row, filter) {
     if (row?.kind !== "filter" || !filter) return false;
-    if (this.#effectsOverVisionEnabled()) return false;
+    if (this.#fogCompositingEnabled()) return false;
     if (getSceneDarknessLevel(canvas?.scene) <= ACTIVE_DARKNESS_EPSILON) return false;
 
     const descriptor = this.#getFilterAboveDarknessPresentationDescriptor(filter);
@@ -1703,50 +1830,6 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Return whether a token/tile placeable intersects the current world-space viewport.
-   *
-   * Dynamic below-object coverage is rendered into the viewport only. Including far off-screen tokens or tiles in the dirty signature can force unnecessary shared mask repaints when unrelated actors or overhead tiles update elsewhere on a large map.
-   *
-   * @param {PlaceableObject|null|undefined} placeable
-   * @param {number} [padding=0]
-   * @returns {boolean}
-   */
-  #placeableIntersectsWorldViewport(placeable, padding = 0) {
-    if (!placeable || placeable.destroyed) return false;
-    const viewport = this.#getWorldViewportBoundsForFrame();
-    if (!viewport) return true;
-
-    const pad = Math.max(0, Number(padding) || 0);
-    const bounds = placeable?.bounds ?? null;
-    const x = Number(bounds?.x ?? placeable?.x ?? placeable?.document?.x ?? Number.NaN);
-    const y = Number(bounds?.y ?? placeable?.y ?? placeable?.document?.y ?? Number.NaN);
-    const width = Number(
-      bounds?.width ??
-        placeable?.w ??
-        placeable?.width ??
-        placeable?.document?.width ??
-        placeable?.texture?.width ??
-        Number.NaN,
-    );
-    const height = Number(
-      bounds?.height ??
-        placeable?.h ??
-        placeable?.height ??
-        placeable?.document?.height ??
-        placeable?.texture?.height ??
-        Number.NaN,
-    );
-
-    if (![x, y, width, height].every(Number.isFinite)) return true;
-    const minX = x - pad;
-    const minY = y - pad;
-    const maxX = x + Math.max(0, width) + pad;
-    const maxY = y + Math.max(0, height) + pad;
-
-    return maxX >= viewport.minX && minX <= viewport.maxX && maxY >= viewport.minY && minY <= viewport.maxY;
-  }
-
-  /**
    * Return whether a suppression behavior type is active for the Region.
    *
    * @param {PlaceableObject|null|undefined} region
@@ -1779,13 +1862,13 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Return whether a row is a non-rendering scene-suppression stack operator.
+   * Return whether a row is a non-rendering restriction operator.
    *
    * @param {object|null|undefined} row
    * @returns {boolean}
    */
   #rowIsSuppressionOperator(row) {
-    return row?.kind === "suppression";
+    return row?.kind === "suppression" || row?.kind === "weather";
   }
 
   /**
@@ -1970,6 +2053,8 @@ export class GlobalEffectsCompositor {
    * @returns {boolean}
    */
   #rowHasRelevantSuppressionRegions(row, kind) {
+    const rowIndex = this._stackRowsIndexFrameCache?.get(row?.uid);
+    if (rowIndex !== undefined && rowIndex <= this._firstSuppressionIndexFrame) return false;
     const normalizedKind = kind === "filters" ? "filters" : "particles";
     if (!this.#hasSuppressionRegionsForFrame(normalizedKind)) return false;
     return this.#rowHasActiveSuppressionOperators(row, normalizedKind);
@@ -2230,30 +2315,7 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Return whether the token is directly hovered.
-   * @param {object|null|undefined} token
-   * @returns {boolean}
-   */
-  #tokenIsDirectlyHoveredForSuppressionFallback(token) {
-    if (!token || token.destroyed) return false;
-    if (token.hover === true || token.hovered === true) return true;
-
-    const hovered = [canvas?.tokens?.hover, token?.layer?.hover, canvas?.activeLayer?.hover].filter(Boolean);
-    const tokenId = token?.document?.id ?? token?.id ?? null;
-    const tokenUuid = token?.document?.uuid ?? null;
-    for (const candidate of hovered) {
-      if (candidate === token) return true;
-      const candidateId = candidate?.document?.id ?? candidate?.id ?? null;
-      if (candidateId && tokenId && String(candidateId) === String(tokenId)) return true;
-      const candidateUuid = candidate?.document?.uuid ?? null;
-      if (candidateUuid && tokenUuid && candidateUuid === tokenUuid) return true;
-    }
-
-    return false;
-  }
-
-  /**
-   * Return the only tokens that can trigger the direct lower-Level suppression fallback. Keeping this to the live hover/control set avoids scanning every token from the compositor hot path while preserving the intended v39 case.
+   * Return the hovered and controlled tokens that can reveal a lower Level through scene suppression.
    *
    * @returns {Token[]}
    */
@@ -2391,7 +2453,7 @@ export class GlobalEffectsCompositor {
 
       let revealed =
         token?.controlled === true ||
-        this.#tokenIsDirectlyHoveredForSuppressionFallback(token) === true ||
+        tokenIsDirectlyHovered(token) === true ||
         sceneMaskContainsTokenCenter(token) === true;
 
       if (!revealed) {
@@ -3000,7 +3062,7 @@ export class GlobalEffectsCompositor {
     sprite.filters = [filter];
 
     try {
-      renderer.render(sprite, {
+      renderTexturePass(renderer, sprite, {
         renderTexture: target,
         clear: false,
         skipUpdateTransform: false,
@@ -3101,7 +3163,7 @@ export class GlobalEffectsCompositor {
     };
 
     for (const row of rows) {
-      if (this.#rowIsSuppressionOperator(row) || this.#rowIsFoundryGrid(row)) continue;
+      if (row.kind === "fog" || this.#rowIsSuppressionOperator(row) || this.#rowIsFoundryGrid(row)) continue;
       const rowScope = this.#getRowScope(row);
       const usesSelectedLevelSurfaceMask = this.#rowUsesSelectedLevelSurfaceMask(row);
       const hasLevelLimitedOutput = this.#rowHasLevelLimitedOutput(row);
@@ -3134,6 +3196,8 @@ export class GlobalEffectsCompositor {
     const info = frameInfo ?? this._analyzeRowsForFrame(rows);
     if (!info?.hasSceneFilterRows && !info?.hasSceneParticleRows) return false;
     if (!hasActiveRadialRestrictWeatherTilesForMask("all", { includeOffscreen: true })) return false;
+
+    this._captureTransformTargets.clear();
 
     let cameraKey = "";
     try {
@@ -3182,16 +3246,12 @@ export class GlobalEffectsCompositor {
       if (!mesh || mesh.destroyed) return false;
       const object = fxmLinkedPlaceableFromDisplayObject(mesh);
       const liveMesh = object?.mesh ?? object?.primaryMesh ?? object?.sprite ?? mesh;
-      const hoverState = fxmGetPublicHoverFadeState(liveMesh, mesh);
+      const hoverState = getRenderedHoverFadeState(liveMesh, mesh);
       if (hoverState?.faded || hoverState?.hovered) return true;
 
-      const fadeOcclusion = Number(
-        liveMesh?.fadeOcclusion ??
-          liveMesh?.shader?.uniforms?.fadeOcclusion ??
-          mesh?.fadeOcclusion ??
-          mesh?.shader?.uniforms?.fadeOcclusion ??
-          0,
-      );
+      const renderedState = getRenderedOcclusionState(liveMesh);
+      if (!renderedState) return true;
+      const fadeOcclusion = Math.max(renderedState.fade, hoverState?.occlusion ?? 0);
       return Number.isFinite(fadeOcclusion) && fadeOcclusion > 0.001;
     };
 
@@ -3245,17 +3305,12 @@ export class GlobalEffectsCompositor {
         if (document?.hidden) continue;
 
         const liveMesh = object?.mesh ?? object?.primaryMesh ?? object?.sprite ?? mesh;
-        const hoverState = fxmGetPublicHoverFadeState(liveMesh, mesh);
+        const hoverState = getRenderedHoverFadeState(liveMesh, mesh);
         if (hoverState?.faded || hoverState?.hovered) return remember(true);
 
-        const fadeOcclusion = Number(
-          liveMesh?.fadeOcclusion ??
-            liveMesh?.shader?.uniforms?.fadeOcclusion ??
-            mesh?.fadeOcclusion ??
-            mesh?.shader?.uniforms?.fadeOcclusion ??
-            hoverState?.occlusion ??
-            0,
-        );
+        const renderedState = getRenderedOcclusionState(liveMesh);
+        if (!renderedState) return remember(true);
+        const fadeOcclusion = Math.max(renderedState.fade, hoverState?.occlusion ?? 0);
         if (Number.isFinite(fadeOcclusion) && fadeOcclusion > 0.001) return remember(true);
       }
     } catch (err) {
@@ -3480,10 +3535,7 @@ export class GlobalEffectsCompositor {
 
     const sources = [];
     const seen = new Set();
-    for (const entry of fxmGetLevelImagePaths(level, {
-      foregroundOnly,
-      scene: level?.parent ?? canvas?.scene ?? null,
-    })) {
+    for (const entry of this.#getLevelArtworkPaths(level, foregroundOnly)) {
       const key = normalizeComparableSourcePath(entry);
       if (!key || seen.has(key)) continue;
       seen.add(key);
@@ -3544,7 +3596,7 @@ export class GlobalEffectsCompositor {
 
         sprite.texture = texture;
         sprite.transform.setFromMatrix(rect.matrix ?? new PIXI.Matrix());
-        renderer.render(sprite, {
+        renderTexturePass(renderer, sprite, {
           renderTexture,
           clear: false,
           skipUpdateTransform: false,
@@ -3566,291 +3618,46 @@ export class GlobalEffectsCompositor {
     return rendered;
   }
 
-  /**
-   * Coerce a value into a finite number, returning null for absent or invalid values.
-   *
-   * @param {*} value
-   * @returns {number|null}
-   */
-  #finiteNumber(value) {
-    if (value === null || value === undefined || value === "") return null;
-    const number = Number(value);
-    return Number.isFinite(number) ? number : null;
+  /** Resolve Level artwork placement when no live mesh is available. */
+  #resolveConfiguredLevelImagePlacement(levelId, texture) {
+    return getLevelArtworkWorldPlacement(this.#getSceneLevelById(levelId), texture, canvas?.dimensions?.sceneRect);
   }
 
-  /**
-   * Return the first finite numeric candidate.
-   *
-   * @param {...*} values
-   * @returns {number|null}
-   */
-  #firstFiniteNumber(...values) {
-    for (const value of values) {
-      const number = this.#finiteNumber(value);
-      if (number !== null) return number;
-    }
-    return null;
-  }
-
-  /**
-   * Resolve a rectangle-like value from common Foundry/PIXI shape fields.
-   *
-   * @param {*} value
-   * @param {Set<object>} [visited]
-   * @returns {{x:number,y:number,width:number,height:number}|null}
-   */
-  #extractRectLike(value, visited = new Set()) {
-    if (!value || (typeof value !== "object" && typeof value !== "function")) return null;
-    if (visited.has(value)) return null;
-    visited.add(value);
-
-    const x = this.#firstFiniteNumber(value.x, value.left, value.minX);
-    const y = this.#firstFiniteNumber(value.y, value.top, value.minY);
-    let width = this.#firstFiniteNumber(value.width, value.w);
-    let height = this.#firstFiniteNumber(value.height, value.h);
-
-    const right = this.#firstFiniteNumber(value.right, value.maxX);
-    const bottom = this.#firstFiniteNumber(value.bottom, value.maxY);
-    if (width === null && x !== null && right !== null) width = right - x;
-    if (height === null && y !== null && bottom !== null) height = bottom - y;
-
-    if (x !== null && y !== null && width !== null && height !== null && width > 0 && height > 0) {
-      return { x, y, width, height };
-    }
-
-    for (const key of [
-      "bounds",
-      "localBounds",
-      "worldBounds",
-      "sceneRect",
-      "rect",
-      "rectangle",
-      "dimensions",
-      "frame",
-    ]) {
-      const nested = value?.[key];
-      if (nested && nested !== value) {
-        const rect = this.#extractRectLike(nested, visited);
-        if (rect) return rect;
-      }
-    }
-
-    return null;
-  }
-
-  /**
-   * Return probable Level texture placement data objects.
-   *
-   * @param {foundry.documents.Level|null|undefined} level
-   * @param {{ foregroundOnly?: boolean }} [options]
-   * @returns {object[]}
-   */
-  #getConfiguredLevelTexturePlacementCandidates(level, { foregroundOnly = false } = {}) {
-    if (!level) return [];
-    return fxmGetLevelImageCandidates(level, { foregroundOnly }).filter(
-      (candidate) => candidate && (typeof candidate === "object" || typeof candidate === "function"),
-    );
-  }
-  /**
-   * Resolve configured Level artwork bounds in scene/world coordinates without assuming the artwork spans the whole scene.
-   *
-   * @param {string|null|undefined} levelId
-   * @param {PIXI.Texture|null|undefined} texture
-   * @param {{ foregroundOnly?: boolean }} [options]
-   * @returns {{x:number,y:number,width:number,height:number}|null}
-   */
-  #resolveConfiguredLevelImageWorldRect(levelId, texture = null, { foregroundOnly = false } = {}) {
-    const level = this.#getSceneLevelById(levelId);
-    if (!level) return null;
-
-    const candidates = this.#getConfiguredLevelTexturePlacementCandidates(level, { foregroundOnly });
-    for (const candidate of candidates) {
-      const rect = this.#extractRectLike(candidate);
-      if (rect) return rect;
-    }
-
-    const baseTexture = texture?.baseTexture ?? null;
-    const textureWidth = this.#firstFiniteNumber(
-      texture?.orig?.width,
-      texture?.frame?.width,
-      texture?.width,
-      baseTexture?.realWidth,
-      baseTexture?.width,
-    );
-    const textureHeight = this.#firstFiniteNumber(
-      texture?.orig?.height,
-      texture?.frame?.height,
-      texture?.height,
-      baseTexture?.realHeight,
-      baseTexture?.height,
-    );
-
-    for (const candidate of candidates) {
-      const position =
-        candidate?.position ?? candidate?.offset ?? candidate?.translation ?? candidate?.translate ?? null;
-      const size = candidate?.size ?? candidate?.dimensions ?? candidate?.scale ?? null;
-      const x = this.#firstFiniteNumber(
-        candidate?.x,
-        candidate?.offsetX,
-        candidate?.left,
-        candidate?.minX,
-        position?.x,
-        position?.left,
-        level?.x,
-      );
-      const y = this.#firstFiniteNumber(
-        candidate?.y,
-        candidate?.offsetY,
-        candidate?.top,
-        candidate?.minY,
-        position?.y,
-        position?.top,
-        level?.y,
-      );
-      let width = this.#firstFiniteNumber(
-        candidate?.width,
-        candidate?.w,
-        candidate?.sizeX,
-        candidate?.scaleWidth,
-        size?.width,
-        size?.w,
-      );
-      let height = this.#firstFiniteNumber(
-        candidate?.height,
-        candidate?.h,
-        candidate?.sizeY,
-        candidate?.scaleHeight,
-        size?.height,
-        size?.h,
-      );
-      const scaleX = this.#firstFiniteNumber(candidate?.scaleX, candidate?.scale?.x, size?.x, candidate?.scale);
-      const scaleY = this.#firstFiniteNumber(candidate?.scaleY, candidate?.scale?.y, size?.y, candidate?.scale);
-
-      if (width === null && textureWidth !== null && scaleX !== null) width = Math.abs(textureWidth * scaleX);
-      if (height === null && textureHeight !== null && scaleY !== null) height = Math.abs(textureHeight * scaleY);
-
-      if (width !== null && height !== null && width > 0 && height > 0) {
-        const sceneRect = canvas?.dimensions?.sceneRect ?? null;
-        return {
-          x: x ?? (Number(sceneRect?.x) || 0),
-          y: y ?? (Number(sceneRect?.y) || 0),
-          width,
-          height,
-        };
-      }
-    }
-
-    return null;
-  }
-
-  /**
-   * Convert scene/world artwork bounds into viewport-space render bounds.
-   *
-   * @param {string|null|undefined} levelId
-   * @param {{ texture?: PIXI.Texture|null, foregroundOnly?: boolean, allowSceneRectFallback?: boolean }} [options]
-   * @returns {{left:number,top:number,right:number,bottom:number,width:number,height:number,matrix:PIXI.Matrix}|null}
-   */
-  #getConfiguredLevelImageScreenRect(
-    levelId,
-    { texture = null, foregroundOnly = false, allowSceneRectFallback = false } = {},
-  ) {
-    let worldRect = this.#resolveConfiguredLevelImageWorldRect(levelId, texture, { foregroundOnly });
-    if (!worldRect && allowSceneRectFallback && this.#allowConfiguredLevelImageSceneRectFallback(texture)) {
-      const sceneRect = canvas?.dimensions?.sceneRect ?? null;
-      worldRect = this.#extractRectLike(sceneRect);
-    }
-    if (!worldRect) return null;
-
-    const stageMatrix = this.#currentLiveStageMatrix();
-    const quad = projectRectToQuad(stageMatrix, worldRect, new Float32Array(8));
-    const bounds = projectedQuadBounds(quad);
-    if (!(bounds.width > 0 && bounds.height > 0)) return null;
-
-    const textureWidth = Math.max(1, Number(texture?.orig?.width ?? texture?.width) || 1);
-    const textureHeight = Math.max(1, Number(texture?.orig?.height ?? texture?.height) || 1);
-    const scaleX = worldRect.width / textureWidth;
-    const scaleY = worldRect.height / textureHeight;
+  /** Project configured artwork into viewport space, preserving anchors, rotation and mirroring. */
+  #getConfiguredLevelImageScreenRect(levelId, { texture = null } = {}) {
+    const placement = this.#resolveConfiguredLevelImagePlacement(levelId, texture);
+    if (!placement) return null;
+    const { matrix: world, width, height } = placement;
+    const stage = this.#currentLiveStageMatrix();
     const matrix = new PIXI.Matrix(
-      stageMatrix.a * scaleX,
-      stageMatrix.b * scaleX,
-      stageMatrix.c * scaleY,
-      stageMatrix.d * scaleY,
-      stageMatrix.a * worldRect.x + stageMatrix.c * worldRect.y + stageMatrix.tx,
-      stageMatrix.b * worldRect.x + stageMatrix.d * worldRect.y + stageMatrix.ty,
+      stage.a * world.a + stage.c * world.b,
+      stage.b * world.a + stage.d * world.b,
+      stage.a * world.c + stage.c * world.d,
+      stage.b * world.c + stage.d * world.d,
+      stage.a * world.tx + stage.c * world.ty + stage.tx,
+      stage.b * world.tx + stage.d * world.ty + stage.ty,
     );
-
-    return { ...bounds, matrix };
+    const quad = projectRectToQuad(matrix, { x: 0, y: 0, width, height }, new Float32Array(8));
+    const bounds = projectedQuadBounds(quad);
+    return bounds.width > 0 && bounds.height > 0 ? { ...bounds, matrix } : null;
   }
 
-  /**
-   * Return whether FXMaster may use the scene rectangle as the placement for a configured Level background/foreground image when Foundry does not expose a live mesh or public placement metadata. Native V14 Level artwork is commonly authored as a scene-sized transparent image; using its alpha channel is still much narrower than allowing same-Level Tile silhouettes to define coverage.
-   *
-   * @param {PIXI.Texture|null|undefined} [texture=null]
-   * @returns {boolean}
-   */
-  #allowConfiguredLevelImageSceneRectFallback(texture = null) {
-    const sceneRect = canvas?.dimensions?.sceneRect ?? null;
-    const width = Number(sceneRect?.width ?? canvas?.dimensions?.sceneWidth ?? canvas?.scene?.width ?? Number.NaN);
-    const height = Number(sceneRect?.height ?? canvas?.dimensions?.sceneHeight ?? canvas?.scene?.height ?? Number.NaN);
-    if (!(Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0)) return false;
-
-    if (!texture) return true;
-    const baseTexture = texture?.baseTexture ?? null;
-    if (!baseTexture || baseTexture.destroyed || baseTexture.valid === false) return false;
-
-    const textureWidth = this.#firstFiniteNumber(
-      texture?.orig?.width,
-      texture?.frame?.width,
-      texture?.width,
-      baseTexture?.realWidth,
-      baseTexture?.width,
-    );
-    const textureHeight = this.#firstFiniteNumber(
-      texture?.orig?.height,
-      texture?.frame?.height,
-      texture?.height,
-      baseTexture?.realHeight,
-      baseTexture?.height,
-    );
-    if (!(textureWidth > 0 && textureHeight > 0)) return true;
-
-    const sceneAspect = width / height;
-    const textureAspect = textureWidth / textureHeight;
-    if (!(Number.isFinite(sceneAspect) && sceneAspect > 0 && Number.isFinite(textureAspect) && textureAspect > 0))
-      return true;
-
-    /**
-     * Exact dimensions can differ slightly because of WebP metadata, canvas padding, or device-pixel scaling. Aspect-ratio matching is enough to avoid obviously unrelated portrait/sprite assets being stretched into a Level coverage mask.
-     */
-    return Math.abs(sceneAspect - textureAspect) <= 0.02;
-  }
-
-  /**
-   * Return whether configured Level artwork can be rendered into a mask.
-   *
-   * @param {string|null|undefined} levelId
-   * @param {{ foregroundOnly?: boolean, allowSceneRectFallback?: boolean }} [options]
-   * @returns {boolean}
-   */
-  #configuredLevelImageMaskBoundsAvailable(levelId, { foregroundOnly = false, allowSceneRectFallback = false } = {}) {
+  /** Return whether live or configured Level artwork can provide mask coverage. */
+  #configuredLevelImageMaskBoundsAvailable(levelId, { foregroundOnly = false } = {}) {
     if (!levelId || !this.#getConfiguredLevelImageSources(levelId, { foregroundOnly }).length) return false;
     const levelIds = new Set([levelId]);
     if (this._collectConfiguredLevelTextureObjectsForLevelIds(levelIds, { foregroundOnly }).length) return true;
-    if (this.#resolveConfiguredLevelImageWorldRect(levelId, null, { foregroundOnly })) return true;
-
     for (const src of this.#getConfiguredLevelImageSources(levelId, { foregroundOnly })) {
       try {
         const texture = PIXI.Texture.from(src);
-        const baseTexture = texture?.baseTexture ?? null;
+        const baseTexture = texture?.baseTexture;
         if (!texture || texture.destroyed || !baseTexture || baseTexture.destroyed || baseTexture.valid === false)
           continue;
-        if (this.#resolveConfiguredLevelImageWorldRect(levelId, texture, { foregroundOnly })) return true;
-        if (allowSceneRectFallback && this.#allowConfiguredLevelImageSceneRectFallback(texture)) return true;
+        if (this.#resolveConfiguredLevelImagePlacement(levelId, texture)) return true;
       } catch (err) {
         logger.debug("FXMaster:", err);
       }
     }
-
     return false;
   }
 
@@ -3918,7 +3725,7 @@ export class GlobalEffectsCompositor {
     sprite.filters = maskFilter ? [maskFilter] : null;
 
     try {
-      renderer.render(sprite, {
+      renderTexturePass(renderer, sprite, {
         renderTexture,
         clear: false,
         skipUpdateTransform: false,
@@ -4024,7 +3831,7 @@ export class GlobalEffectsCompositor {
     sprite.blendMode = PIXI.BLEND_MODES.ERASE;
 
     try {
-      canvas.app.renderer.render(sprite, {
+      renderTexturePass(canvas.app.renderer, sprite, {
         renderTexture: output,
         clear: false,
         skipUpdateTransform: false,
@@ -4039,24 +3846,6 @@ export class GlobalEffectsCompositor {
         logger.debug("FXMaster:", err);
       }
     }
-  }
-
-  /**
-   * Resolve the native depth-occlusion elevation for a compositor row.
-   *
-   * @param {{ kind?: string, uid?: string }|null|undefined} row
-   * @returns {number}
-   */
-  #resolveOcclusionElevationForRow(row) {
-    const fallbackElevation = Number(canvas?.particleeffects?.elevation);
-    const fallback = Number.isFinite(fallbackElevation) ? fallbackElevation : Infinity;
-
-    const regionDocument = this.#getRowScope(row) === "region" ? this.#getRegionDocumentForRow(row) : null;
-
-    return resolveDocumentOcclusionElevation(regionDocument, {
-      fallback,
-      preferForeground: this.#rowWantsBelowForeground(row),
-    });
   }
 
   /**
@@ -4338,67 +4127,15 @@ export class GlobalEffectsCompositor {
     );
     if (!candidateLevelIds.size) return remember(visibleLevelIds);
 
-    const allCandidatesVisible = () => visibleLevelIds.size >= candidateLevels.length;
-
-    for (const mesh of this.#getPrimaryLevelTexturesForFrame()) {
-      if (allCandidatesVisible()) break;
-
-      const object = mesh?.object ?? null;
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(mesh, object);
-      const captureObject = this.#displayObjectContributesVisiblePixels(mesh)
-        ? mesh
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
-        ? liveRenderObject
-        : null;
-      if (!captureObject) continue;
-      if (!this.#displayObjectIntersectsViewport(captureObject)) continue;
-
-      const document = mesh?.level?.document ?? mesh?.level ?? object?.document ?? object ?? null;
-      const level = mesh?.level ?? object?.level ?? document?.level ?? null;
-      const elevation = Number(
-        mesh?.elevation ??
-          document?.elevation?.bottom ??
-          document?.elevation ??
-          object?.document?.elevation?.bottom ??
-          object?.document?.elevation ??
-          Number.NaN,
-      );
-      this.#addStrictSurfaceLevelMatches(
-        visibleLevelIds,
-        { mesh, object, document, level, elevation },
-        candidateLevelIds,
-      );
+    for (const id of this.#firstStrictPrimarySurfaces(candidateLevelIds).keys()) {
+      if (candidateLevelIds.has(id)) visibleLevelIds.add(id);
     }
 
-    if (allCandidatesVisible()) return remember(visibleLevelIds);
-    for (const mesh of this.#getPrimaryTileMeshesForFrame()) {
-      if (allCandidatesVisible()) break;
-
-      const tileObject = fxmLinkedPlaceableFromDisplayObject(mesh);
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(mesh, tileObject);
-      const captureObject = this.#displayObjectContributesVisiblePixels(mesh)
-        ? mesh
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
-        ? liveRenderObject
-        : null;
-      if (!captureObject) continue;
-      if (!this.#displayObjectIntersectsViewport(captureObject)) continue;
-      if (tileObject && !this.#tileIsActiveOnCanvas(tileObject)) continue;
-
-      const document = tileObject?.document ?? null;
-      const elevation = Number(mesh?.elevation ?? document?.elevation ?? tileObject?.elevation ?? Number.NaN);
-      const level = mesh?.level ?? tileObject?.level ?? document?.level ?? null;
-      this.#addStrictSurfaceLevelMatches(
-        visibleLevelIds,
-        { mesh, object: tileObject, document: document ?? tileObject ?? null, level, elevation },
-        candidateLevelIds,
-      );
-    }
-
-    if (allCandidatesVisible()) return remember(visibleLevelIds);
+    if (visibleLevelIds.size >= candidateLevels.length) return remember(visibleLevelIds);
     for (const object of this._collectConfiguredLevelTextureObjectsForLevelIds(candidateLevelIds)) {
-      if (allCandidatesVisible()) break;
-      this.#addStrictSurfaceLevelMatches(visibleLevelIds, { mesh: object, object }, candidateLevelIds);
+      const id = this.#getStrictSurfaceLevelId({ mesh: object, object });
+      if (candidateLevelIds.has(id)) visibleLevelIds.add(id);
+      if (visibleLevelIds.size >= candidateLevels.length) break;
     }
 
     return remember(visibleLevelIds);
@@ -4729,22 +4466,24 @@ export class GlobalEffectsCompositor {
       return value;
     };
 
-    const surfacePaths = this._collectSurfaceComparableSourcePaths({ mesh, object, document, level });
-    if (!surfacePaths.size) return remember(new Set());
-
     const scene = canvas?.scene ?? document?.parent ?? object?.document?.parent ?? level?.parent ?? null;
+    const plan = this.#getLevelTexturePlanForFrame(scene);
+    if (!plan.byNormalizedSrc.size) return remember(new Set());
 
-    const plans = this._surfaceLevelTexturePlansFrameCache;
-    let plan = null;
-    if (plans && scene) {
-      plan = plans.get(scene);
-      if (!plan) {
-        plan = fxmGetLevelTexturePlan(scene);
-        plans.set(scene, plan);
-      }
-    }
-
+    const surfacePaths = this._collectSurfaceComparableSourcePaths({ mesh, object, document, level });
     return remember(fxmResolveLevelIdsForComparableSourcePaths(surfacePaths, scene, { plan }));
+  }
+
+  /** Share the scene artwork plan across all Level and surface lookups in the active render. */
+  #getLevelTexturePlanForFrame(scene) {
+    const plans = this._surfaceExplicitLevelIdsFrameCache && this._surfaceLevelTexturePlansFrameCache;
+    if (!plans || !scene) return fxmGetLevelTexturePlan(scene);
+    let plan = plans.get(scene);
+    if (!plan) {
+      plan = fxmGetLevelTexturePlan(scene);
+      plans.set(scene, plan);
+    }
+    return plan;
   }
 
   /**
@@ -4772,9 +4511,13 @@ export class GlobalEffectsCompositor {
    * Resolve Level ids through Foundry's public document ownership API.
    *
    * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null }} options
+   * @param {boolean} [uniqueOnly] Stop after two different Level ids disprove unique ownership.
    * @returns {Set<string>}
    */
-  #resolveSurfaceIncludedLevelIds({ mesh = null, object = null, document = null, level = null } = {}) {
+  #resolveSurfaceIncludedLevelIds(
+    { mesh = null, object = null, document = null, level = null } = {},
+    uniqueOnly = false,
+  ) {
     const ids = new Set();
     const scene = canvas?.scene ?? document?.parent ?? object?.document?.parent ?? level?.parent ?? null;
     if (!scene) return ids;
@@ -4797,7 +4540,10 @@ export class GlobalEffectsCompositor {
         const levelId = sceneLevel?.id ?? null;
         if (!levelId) continue;
         const included = documentIncludedInLevel(candidate, sceneLevel);
-        if (included === true) ids.add(levelId);
+        if (included === true) {
+          ids.add(levelId);
+          if (uniqueOnly && ids.size === 2) return ids;
+        }
       }
     }
 
@@ -4847,80 +4593,50 @@ export class GlobalEffectsCompositor {
   /**
    * Return whether a live surface resolves directly to one of the supplied Level ids without using broad elevation-window overlap. Region-behavior masks use this stricter identity so an intermediate Level cannot accidentally select a higher overlay surface.
    *
-   * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} options
+   * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} surface
    * @param {Set<string>|null|undefined} levelIds
    * @returns {boolean}
    */
-  #surfaceStrictlyTargetsLevelIds(
-    { mesh = null, object = null, document = null, level = null, elevation = Number.NaN } = {},
-    levelIds,
-  ) {
-    if (!(levelIds?.size > 0)) return false;
-
-    const configuredIds = this.#resolveSurfaceConfiguredLevelIds({ mesh, object, document, level });
-    if (configuredIds.size === 1) return this.#surfaceLevelIdsIntersect(configuredIds, levelIds);
-
-    const ownerIds = this.#resolveSurfaceOwnerLevelIds({ mesh, object, document, level });
-    if (ownerIds.size === 1) return this.#surfaceLevelIdsIntersect(ownerIds, levelIds);
-
-    const includedIds = this.#resolveSurfaceIncludedLevelIds({ mesh, object, document, level });
-    if (includedIds.size === 1) return this.#surfaceLevelIdsIntersect(includedIds, levelIds);
-
-    const explicitIds = this.#resolveSurfaceLevelIds({ mesh, object, document, level });
-    if (explicitIds.size === 1) return this.#surfaceLevelIdsIntersect(explicitIds, levelIds);
-
-    const inferredLevel = inferVisibleLevelForDocument(document ?? object ?? level ?? null, elevation);
-    if (inferredLevel?.id) return levelIds.has(inferredLevel.id);
-
-    const directLevelId = level?.id ?? document?.level?.id ?? object?.level?.id ?? object?.document?.level?.id ?? null;
-    return directLevelId ? levelIds.has(directLevelId) : false;
+  #surfaceStrictlyTargetsLevelIds(surface, levelIds) {
+    if (!levelIds?.size) return false;
+    const id = this.#getStrictSurfaceLevelId(surface);
+    return !!id && levelIds.has(id);
   }
 
   /**
-   * Return the strict, single-Level identity for a live surface using the same precedence as {@link #surfaceStrictlyTargetsLevelIds}.
-   *
-   * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} options
-   * @returns {Set<string>}
+   * Resolve one strict owner using the same precedence for presence checks and full mask selection.
+   * @param {{mesh?: object|null, object?: object|null, document?: object|null, level?: object|null, elevation?: number}} surface
+   * @returns {string|null}
    */
-  #getStrictSurfaceLevelMatchIds({
-    mesh = null,
-    object = null,
-    document = null,
-    level = null,
-    elevation = Number.NaN,
-  } = {}) {
+  #getStrictSurfaceLevelId({ mesh = null, object = null, document = null, level = null, elevation = Number.NaN } = {}) {
+    const known = this.#strictSurfaceSearch?.owners?.get(mesh);
+    if (
+      known &&
+      known.object === object &&
+      known.document === document &&
+      known.level === level &&
+      Object.is(known.elevation, elevation) &&
+      known.includedInLevel === document.includedInLevel
+    )
+      return known.strictLevelId;
+
     const configuredIds = this.#resolveSurfaceConfiguredLevelIds({ mesh, object, document, level });
-    if (configuredIds.size === 1) return configuredIds;
+    if (configuredIds.size === 1) return configuredIds.values().next().value;
 
     const ownerIds = this.#resolveSurfaceOwnerLevelIds({ mesh, object, document, level });
-    if (ownerIds.size === 1) return ownerIds;
+    if (ownerIds.size === 1) return ownerIds.values().next().value;
 
-    const includedIds = this.#resolveSurfaceIncludedLevelIds({ mesh, object, document, level });
-    if (includedIds.size === 1) return includedIds;
+    const includedIds = this.#resolveSurfaceIncludedLevelIds({ mesh, object, document, level }, true);
+    if (includedIds.size === 1) return includedIds.values().next().value;
 
     const explicitIds = this.#resolveSurfaceLevelIds({ mesh, object, document, level });
-    if (explicitIds.size === 1) return explicitIds;
+    if (explicitIds.size === 1) return explicitIds.values().next().value;
 
     const inferredLevel = inferVisibleLevelForDocument(document ?? object ?? level ?? null, elevation);
-    if (inferredLevel?.id) return new Set([inferredLevel.id]);
+    if (inferredLevel?.id) return inferredLevel.id;
 
     const directLevelId = level?.id ?? document?.level?.id ?? object?.level?.id ?? object?.document?.level?.id ?? null;
-    return directLevelId ? new Set([directLevelId]) : new Set();
-  }
-
-  /**
-   * Add strict surface Level matches that intersect a candidate Level set.
-   *
-   * @param {Set<string>} output
-   * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} surface
-   * @param {Set<string>} candidateLevelIds
-   * @returns {void}
-   */
-  #addStrictSurfaceLevelMatches(output, surface, candidateLevelIds) {
-    if (!(output instanceof Set) || !(candidateLevelIds?.size > 0)) return;
-    for (const levelId of this.#getStrictSurfaceLevelMatchIds(surface)) {
-      if (candidateLevelIds.has(levelId)) output.add(levelId);
-    }
+    return directLevelId || null;
   }
 
   /**
@@ -5132,34 +4848,16 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Add configured background and foreground image paths for a Level document.
+   * Read authored Level artwork using the current scene's texture plan.
    *
    * @param {foundry.documents.Level|null|undefined} level
-   * @param {Set<string>} output
-   * @returns {void}
+   * @param {boolean} foregroundOnly
+   * @returns {Set<string>}
    */
-  #addLevelConfiguredImagePaths(level, output) {
-    if (!level || !(output instanceof Set)) return;
-    for (const pathValue of fxmGetLevelImagePaths(level, { scene: level?.parent ?? canvas?.scene ?? null })) {
-      output.add(pathValue);
-    }
-  }
-
-  /**
-   * Add configured foreground image paths for a Level document.
-   *
-   * @param {foundry.documents.Level|null|undefined} level
-   * @param {Set<string>} output
-   * @returns {void}
-   */
-  #addLevelConfiguredForegroundImagePaths(level, output) {
-    if (!level || !(output instanceof Set)) return;
-    for (const pathValue of fxmGetLevelImagePaths(level, {
-      foregroundOnly: true,
-      scene: level?.parent ?? canvas?.scene ?? null,
-    })) {
-      output.add(pathValue);
-    }
+  #getLevelArtworkPaths(level, foregroundOnly) {
+    if (!level) return new Set();
+    const scene = level.parent ?? canvas?.scene ?? null;
+    return fxmGetLevelImagePaths(level, { foregroundOnly, scene, plan: this.#getLevelTexturePlanForFrame(scene) });
   }
 
   /**
@@ -5184,8 +4882,7 @@ export class GlobalEffectsCompositor {
     const cache = this._levelConfiguredImagePathsFrameCache;
     if (cache?.has(key)) return cache.get(key) ?? new Set();
 
-    const paths = new Set();
-    this.#addLevelConfiguredImagePaths(level, paths);
+    const paths = this.#getLevelArtworkPaths(level, false);
     cache?.set(key, paths);
     return paths;
   }
@@ -5201,8 +4898,7 @@ export class GlobalEffectsCompositor {
     const cache = this._levelForegroundImagePathsFrameCache;
     if (cache?.has(key)) return cache.get(key) ?? new Set();
 
-    const paths = new Set();
-    this.#addLevelConfiguredForegroundImagePaths(level, paths);
+    const paths = this.#getLevelArtworkPaths(level, true);
     cache?.set(key, paths);
     return paths;
   }
@@ -5459,10 +5155,10 @@ export class GlobalEffectsCompositor {
     }
 
     for (const { object, linkedObject } of Array.from(matches).sort((a, b) => a.order - b.order)) {
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(object, linkedObject);
-      const captureObject = this.#displayObjectContributesVisiblePixels(object)
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(object, linkedObject);
+      const captureObject = displayObjectHasVisiblePixels(object)
         ? object
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
+        : displayObjectHasVisiblePixels(liveRenderObject)
         ? liveRenderObject
         : null;
       if (captureObject && this.#displayObjectIntersectsViewport(captureObject)) push(captureObject);
@@ -5573,24 +5269,27 @@ export class GlobalEffectsCompositor {
    *
    * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} options
    * @param {foundry.documents.Level|null|undefined} targetLevel
-   * @param {{ protectedLevelIds?: Set<string>|null, overlayLevels?: object[]|null, protectExplicitMultiLevelTiles?: boolean }} [options]
+   * @param {{ protectedLevelIds?: Set<string>|null, overlayLevels?: object[]|null, overlayLevelIds?: Set<string>, protectExplicitMultiLevelTiles?: boolean }} [options]
    * @returns {boolean}
    */
   _surfaceBelongsToVisibleOverlayLevels(
     { mesh = null, object = null, document = null, level = null, elevation = Number.NaN } = {},
     targetLevel,
-    { protectedLevelIds = null, overlayLevels = null, protectExplicitMultiLevelTiles = false } = {},
+    {
+      protectedLevelIds = null,
+      overlayLevels = null,
+      overlayLevelIds = null,
+      protectExplicitMultiLevelTiles = false,
+    } = {},
   ) {
     if (!targetLevel) return false;
 
-    const activeOverlayLevels = Array.isArray(overlayLevels)
-      ? overlayLevels
-      : this._getVisibleOverlayLevelsAboveTarget(targetLevel, { protectedLevelIds });
-    if (!activeOverlayLevels.length) return false;
-
-    const overlayLevelIds = new Set(
-      activeOverlayLevels.map((candidate) => candidate?.id).filter((id) => typeof id === "string" && id.length),
-    );
+    if (!overlayLevelIds) {
+      const levels = Array.isArray(overlayLevels)
+        ? overlayLevels
+        : this._getVisibleOverlayLevelsAboveTarget(targetLevel, { protectedLevelIds });
+      overlayLevelIds = new Set(levels.map((level) => level?.id).filter((id) => typeof id === "string" && id.length));
+    }
     if (!overlayLevelIds.size) return false;
 
     const surfaceContext = { mesh, object, document, level, elevation };
@@ -5611,20 +5310,6 @@ export class GlobalEffectsCompositor {
      * If a broad/elevation-window fallback says the surface is also protected, prefer the actual overlay match. This preserves visually upper surfaces that also carry broad multi-Level document assignments while still excluding surfaces that strictly belong to the Region's target Level.
      */
     return true;
-  }
-
-  /**
-   * Return whether a live display object currently contributes visible pixels.
-   *
-   * @param {PIXI.DisplayObject|null|undefined} object
-   * @returns {boolean}
-   */
-  #displayObjectContributesVisiblePixels(object) {
-    if (!fxmPrimaryCanvasObjectIsLive(object)) return false;
-    if (object.visible === false || object.renderable === false) return false;
-
-    const alpha = Number(object.worldAlpha ?? object.alpha ?? 1);
-    return !(Number.isFinite(alpha) && alpha <= 0.001);
   }
 
   /**
@@ -5714,30 +5399,6 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Prefer the live placeable-backed display object for a native Level surface when available.
-   *
-   * @param {PIXI.DisplayObject|null|undefined} primaryObject
-   * @param {object|null|undefined} linkedObject
-   * @returns {PIXI.DisplayObject|null}
-   */
-  #resolveLiveSurfaceDisplayObject(primaryObject, linkedObject) {
-    if (fxmIsCanvasLevelTexture(primaryObject)) {
-      return fxmPrimaryCanvasObjectIsLive(primaryObject) ? primaryObject : null;
-    }
-
-    for (const object of [
-      linkedObject?.mesh ?? null,
-      linkedObject?.primaryMesh ?? null,
-      linkedObject?.sprite ?? null,
-      primaryObject ?? null,
-      linkedObject ?? null,
-    ]) {
-      if (fxmPrimaryCanvasObjectIsLive(object)) return object;
-    }
-    return null;
-  }
-
-  /**
    * Collect currently rendered upper-level surfaces above a target level.
    *
    * @param {foundry.documents.Level|null|undefined} targetLevel
@@ -5764,6 +5425,10 @@ export class GlobalEffectsCompositor {
     const overlayLevels = this._getVisibleOverlayLevelsAboveTarget(targetLevel, { protectedLevelIds });
     if (!overlayLevels.length) return remember([]);
 
+    const overlayLevelIds = new Set(
+      overlayLevels.map((level) => level?.id).filter((id) => typeof id === "string" && id.length),
+    );
+    const overlayOptions = { protectedLevelIds, overlayLevels, overlayLevelIds, protectExplicitMultiLevelTiles };
     const protectedImagePaths = this.#getProtectedLevelImagePaths(protectedLevelIds);
     const objects = [];
     const seen = new Set();
@@ -5775,10 +5440,10 @@ export class GlobalEffectsCompositor {
 
     for (const mesh of this.#getPrimaryLevelTexturesForFrame()) {
       const object = mesh?.object ?? null;
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(mesh, object);
-      const captureObject = this.#displayObjectContributesVisiblePixels(mesh)
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, object);
+      const captureObject = displayObjectHasVisiblePixels(mesh)
         ? mesh
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
+        : displayObjectHasVisiblePixels(liveRenderObject)
         ? liveRenderObject
         : null;
       if (!captureObject) continue;
@@ -5795,14 +5460,8 @@ export class GlobalEffectsCompositor {
           object?.document?.elevation ??
           Number.NaN,
       );
-      if (
-        !this._surfaceBelongsToVisibleOverlayLevels({ mesh, object, document, level, elevation }, targetLevel, {
-          protectedLevelIds,
-          overlayLevels,
-          protectExplicitMultiLevelTiles,
-        })
-      )
-        continue;
+      const surface = { mesh, object, document, level, elevation };
+      if (!this._surfaceBelongsToVisibleOverlayLevels(surface, targetLevel, overlayOptions)) continue;
 
       if (!includeRevealed) {
         const revealObject = liveRenderObject ?? captureObject;
@@ -5821,10 +5480,10 @@ export class GlobalEffectsCompositor {
 
     for (const mesh of this.#getPrimaryTileMeshesForFrame()) {
       const tileObject = fxmLinkedPlaceableFromDisplayObject(mesh);
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(mesh, tileObject);
-      const captureObject = this.#displayObjectContributesVisiblePixels(mesh)
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, tileObject);
+      const captureObject = displayObjectHasVisiblePixels(mesh)
         ? mesh
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
+        : displayObjectHasVisiblePixels(liveRenderObject)
         ? liveRenderObject
         : null;
       if (!captureObject) continue;
@@ -5839,7 +5498,7 @@ export class GlobalEffectsCompositor {
         !this._surfaceBelongsToVisibleOverlayLevels(
           { mesh, object: tileObject, document: document ?? tileObject ?? null, level, elevation },
           targetLevel,
-          { protectedLevelIds, overlayLevels, protectExplicitMultiLevelTiles },
+          overlayOptions,
         )
       )
         continue;
@@ -5860,11 +5519,153 @@ export class GlobalEffectsCompositor {
     }
 
     if (includeRevealed) {
-      const overlayLevelIds = new Set(overlayLevels.map((level) => level?.id).filter(Boolean));
       for (const object of this._collectConfiguredLevelTextureObjectsForLevelIds(overlayLevelIds)) push(object);
     }
 
     return remember(objects);
+  }
+
+  /**
+   * Retain native Tile ownership across scans. A live match to configured Level artwork takes precedence.
+   * @param {object[]} meshes The current primary Tile registry.
+   * @returns {((mesh:object, surface:object) => object|null)|null}
+   */
+  _createStrictTileOwnerLookup(meshes) {
+    const board = globalThis.canvas;
+    const texturePlan = this.#getLevelTexturePlanForFrame(board.scene);
+    const lookup = this.#strictTileContent.createLookup(
+      {
+        board,
+        scene: board.scene,
+        primary: board.primary,
+        level: board.level,
+        levels: this.#getSceneLevels(),
+        meshes,
+        texturePlan,
+        Mesh: globalThis.foundry?.canvas?.primary?.PrimarySpriteMesh,
+        Tile: globalThis.foundry?.canvas?.placeables?.Tile,
+        Document: globalThis.foundry?.documents?.TileDocument,
+        Canvas: globalThis.foundry?.canvas?.Canvas,
+      },
+      (surface) => this.#getStrictSurfaceLevelId(surface),
+    );
+    if (!lookup || !texturePlan.byNormalizedSrc.size) return lookup;
+    return (mesh, surface) => (this.#resolveSurfaceConfiguredLevelIds(surface).size === 1 ? null : lookup(mesh));
+  }
+
+  /**
+   * Record the first visible native object for each strict Level, in the collector's draw order. Yield at each new match so a single existence check can still stop at its first object.
+   * @param {Map<string, PIXI.DisplayObject>} firstByLevel
+   * @param {WeakMap|null} owners Strict ownership of standard Tile meshes during this native scan.
+   * @returns {Generator<void>}
+   */
+  *#indexStrictPrimarySurfaces(firstByLevel, owners) {
+    const TileDocument = globalThis.foundry?.documents?.TileDocument;
+    const Tile = globalThis.foundry?.canvas?.placeables?.Tile;
+    const Mesh = globalThis.foundry?.canvas?.primary?.PrimarySpriteMesh;
+    const includedInLevel = TileDocument?.prototype?.includedInLevel;
+    const record = (surface, captureObject, content = null) => {
+      const id = content ? content.levelId : this.#getStrictSurfaceLevelId(surface);
+      const { mesh, object, document } = surface;
+      if (
+        owners &&
+        Mesh &&
+        Tile &&
+        typeof includedInLevel === "function" &&
+        mesh.constructor === Mesh &&
+        object?.constructor === Tile &&
+        document?.constructor === TileDocument &&
+        mesh.object === object &&
+        object.document === document &&
+        (mesh.document == null || mesh.document === document) &&
+        document.includedInLevel === includedInLevel &&
+        !Object.hasOwn(document, "includedInLevel")
+      ) {
+        surface.strictLevelId = id;
+        surface.includedInLevel = includedInLevel;
+        owners.set(mesh, surface);
+      }
+      if (!id || firstByLevel.has(id)) return false;
+      firstByLevel.set(id, captureObject);
+      return true;
+    };
+
+    for (const mesh of this.#getPrimaryLevelTexturesForFrame()) {
+      const object = mesh?.object ?? null;
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, object);
+      const captureObject = displayObjectHasVisiblePixels(mesh)
+        ? mesh
+        : displayObjectHasVisiblePixels(liveRenderObject)
+        ? liveRenderObject
+        : null;
+      if (!captureObject) continue;
+      if (!this.#displayObjectIntersectsViewport(captureObject)) continue;
+
+      const document = mesh?.level?.document ?? mesh?.level ?? object?.document ?? object ?? null;
+      const level = mesh?.level ?? object?.level ?? document?.level ?? null;
+      const elevation = Number(
+        mesh?.elevation ??
+          document?.elevation?.bottom ??
+          document?.elevation ??
+          object?.document?.elevation?.bottom ??
+          object?.document?.elevation ??
+          Number.NaN,
+      );
+      if (record({ mesh, object, document, level, elevation }, captureObject)) yield;
+    }
+
+    const meshes = this.#getPrimaryTileMeshesForFrame();
+    let lookup;
+    for (const mesh of meshes) {
+      const tileObject = fxmLinkedPlaceableFromDisplayObject(mesh);
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, tileObject);
+      const captureObject = displayObjectHasVisiblePixels(mesh)
+        ? mesh
+        : displayObjectHasVisiblePixels(liveRenderObject)
+        ? liveRenderObject
+        : null;
+      if (!captureObject) continue;
+      if (!this.#displayObjectIntersectsViewport(captureObject)) continue;
+      if (tileObject && !this.#tileIsActiveOnCanvas(tileObject)) continue;
+
+      const document = tileObject?.document ?? null;
+      const elevation = Number(mesh?.elevation ?? document?.elevation ?? tileObject?.elevation ?? Number.NaN);
+      const level = mesh?.level ?? tileObject?.level ?? document?.level ?? null;
+      const surface = { mesh, object: tileObject, document: document ?? tileObject ?? null, level, elevation };
+      let content = null;
+      if (owners && tileObject && mesh.object === tileObject) {
+        if (lookup === undefined) lookup = this._createStrictTileOwnerLookup(meshes);
+        content = lookup?.(mesh, surface);
+      }
+      if (record(surface, captureObject, content)) yield;
+    }
+  }
+
+  /**
+   * Resume the current frame's native scan only for Levels whose first match is still unknown. Configured artwork has query-specific matching rules and is checked separately by each caller.
+   * @param {Set<string>} levelIds
+   * @returns {Map<string, PIXI.DisplayObject>}
+   */
+  #firstStrictPrimarySurfaces(levelIds) {
+    let search = this.#strictSurfaceSearch;
+    if (!search) {
+      const firstByLevel = new Map();
+      const owners = this._surfaceExplicitLevelIdsFrameCache ? new WeakMap() : null;
+      search = { firstByLevel, owners, remaining: this.#indexStrictPrimarySurfaces(firstByLevel, owners) };
+      if (owners) this.#strictSurfaceSearch = search;
+    }
+    try {
+      for (const id of levelIds) {
+        while (search.remaining && !search.firstByLevel.has(id)) {
+          if (search.remaining.next().done) search.remaining = null;
+        }
+        if (!search.remaining) break;
+      }
+    } catch (error) {
+      this.#strictSurfaceSearch = null;
+      throw error;
+    }
+    return search.firstByLevel;
   }
 
   /**
@@ -5993,6 +5794,13 @@ export class GlobalEffectsCompositor {
       return remember(matches.length ? [matches[0]] : []);
     }
 
+    if (firstOnly && strictLevelIdentity && includeTiles && !includeExplicitMultiLevelTiles && levelIds.size === 1) {
+      const id = levelIds.values().next().value;
+      const nativeObject = this.#firstStrictPrimarySurfaces(levelIds).get(id);
+      const first = nativeObject ?? this._collectConfiguredLevelTextureObjectsForLevelIds(levelIds)[0];
+      return remember(first ? [first] : []);
+    }
+
     const objects = [];
     const seen = new Set();
     const push = (object) => {
@@ -6003,10 +5811,10 @@ export class GlobalEffectsCompositor {
 
     for (const mesh of this.#getPrimaryLevelTexturesForFrame()) {
       const object = mesh?.object ?? null;
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(mesh, object);
-      const captureObject = this.#displayObjectContributesVisiblePixels(mesh)
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, object);
+      const captureObject = displayObjectHasVisiblePixels(mesh)
         ? mesh
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
+        : displayObjectHasVisiblePixels(liveRenderObject)
         ? liveRenderObject
         : null;
       if (!captureObject) continue;
@@ -6035,10 +5843,10 @@ export class GlobalEffectsCompositor {
 
     for (const mesh of this.#getPrimaryTileMeshesForFrame()) {
       const tileObject = fxmLinkedPlaceableFromDisplayObject(mesh);
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(mesh, tileObject);
-      const captureObject = this.#displayObjectContributesVisiblePixels(mesh)
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, tileObject);
+      const captureObject = displayObjectHasVisiblePixels(mesh)
         ? mesh
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
+        : displayObjectHasVisiblePixels(liveRenderObject)
         ? liveRenderObject
         : null;
       if (!captureObject) continue;
@@ -6137,10 +5945,10 @@ export class GlobalEffectsCompositor {
 
     for (const mesh of this.#getPrimaryLevelTexturesForFrame()) {
       const object = mesh?.object ?? null;
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(mesh, object);
-      const captureObject = this.#displayObjectContributesVisiblePixels(mesh)
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, object);
+      const captureObject = displayObjectHasVisiblePixels(mesh)
         ? mesh
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
+        : displayObjectHasVisiblePixels(liveRenderObject)
         ? liveRenderObject
         : null;
       if (!captureObject) continue;
@@ -6630,9 +6438,7 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Capture one selected Level contribution into a union mask without allowing footprint clipping for that Level to erase coverage that was already added by another selected Level.
-   *
-   * v41 clipped the shared selected-Level render texture in-place after every Level capture. For rows assigned to Levels 1 and 3, the later Level 3 footprint could trim away already-rendered full Level 1 coverage. Isolate each footprint-clipped Level in a scratch texture first, then add that per-Level result to the union.
+   * Clip each Level in a scratch texture before adding it to the union mask so its footprint preserves coverage from earlier Levels.
    *
    * @param {string|null|undefined} levelId
    * @param {PIXI.RenderTexture|null|undefined} renderTexture
@@ -7801,7 +7607,7 @@ export class GlobalEffectsCompositor {
     sprite.filters = null;
 
     try {
-      renderer.render(sprite, {
+      renderTexturePass(renderer, sprite, {
         renderTexture,
         clear: true,
         clearColor: [0, 0, 0, 0],
@@ -7830,7 +7636,7 @@ export class GlobalEffectsCompositor {
     for (const object of objects ?? []) {
       if (!object || object.destroyed) continue;
       try {
-        renderer.render(object, {
+        renderTexturePass(renderer, object, {
           renderTexture,
           clear: false,
           skipUpdateTransform: true,
@@ -7906,7 +7712,7 @@ export class GlobalEffectsCompositor {
 
     renderList.__fxmObjects = objects;
     try {
-      renderer.render(renderList, {
+      renderTexturePass(renderer, renderList, {
         renderTexture,
         clear: false,
         skipUpdateTransform: true,
@@ -7948,7 +7754,7 @@ export class GlobalEffectsCompositor {
     sprite.filters = [maskFilter];
 
     try {
-      renderer.render(sprite, {
+      renderTexturePass(renderer, sprite, {
         renderTexture,
         clear: false,
         skipUpdateTransform: false,
@@ -8006,7 +7812,7 @@ export class GlobalEffectsCompositor {
       try {
         object.filters =
           Array.isArray(previousFilters) && previousFilters.length ? [...previousFilters, maskFilter] : [maskFilter];
-        renderer.render(object, {
+        renderTexturePass(renderer, object, {
           renderTexture,
           clear: false,
           skipUpdateTransform: true,
@@ -8060,7 +7866,7 @@ export class GlobalEffectsCompositor {
     let rendered = false;
     for (const object of candidates) {
       try {
-        renderer.render(object, {
+        renderTexturePass(renderer, object, {
           renderTexture,
           clear: false,
           skipUpdateTransform: true,
@@ -8214,6 +8020,8 @@ export class GlobalEffectsCompositor {
     const { width, height, resolution } = this.#getViewportMetrics();
     return [
       canvas?.scene?.id ?? "scene",
+      canvas.app.renderer.CONTEXT_UID,
+      getRenderTexturePassFailureRevision(canvas.app.renderer),
       prefix || "mask",
       this.#levelIdsCacheKey(levelIds),
       this.#levelIdsCacheKey(protectedLevelIds),
@@ -8402,9 +8210,12 @@ export class GlobalEffectsCompositor {
       return remember({ overlayMaskTexture });
     }
 
+    const renderer = canvas.app.renderer;
+    const failureRevision = getRenderTexturePassFailureRevision(renderer);
+    overlayMaskTexture.__fxmRegionUpperMaskContentKey = null;
     this._surfaceMaskReuse?.forget(overlayMaskTexture);
     const capturedUpper = this._captureSurfaceMaskTexture(upperObjects, overlayMaskTexture);
-    if (!capturedUpper) return remember(null);
+    if (!capturedUpper || getRenderTexturePassFailureRevision(renderer) !== failureRevision) return remember(null);
     (this._surfaceMaskReuse ??= new SurfaceMaskReuse(this)).remember(
       upperObjects,
       overlayMaskTexture,
@@ -8547,9 +8358,10 @@ export class GlobalEffectsCompositor {
 
     for (const level of this.#getSceneLevels()) {
       if (!level?.id || allowedLevelIds.has(level.id)) continue;
-      if (!this.#levelIsVisibleForCompositing(level, { includeTiles: true, strictLevelIdentity: true })) continue;
-      if (selectedLevels.some((targetLevel) => this.#levelIsAboveTargetLevel(level, targetLevel)))
+      if (!selectedLevels.some((targetLevel) => this.#levelIsAboveTargetLevel(level, targetLevel))) continue;
+      if (this.#levelIsVisibleForCompositing(level, { includeTiles: true, strictLevelIdentity: true })) {
         blockers.add(level.id);
+      }
     }
 
     return remember(blockers.size ? blockers : null);
@@ -8594,10 +8406,10 @@ export class GlobalEffectsCompositor {
 
     for (const mesh of this.#getPrimaryLevelTexturesForFrame()) {
       const object = mesh?.object ?? null;
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(mesh, object);
-      const captureObject = this.#displayObjectContributesVisiblePixels(mesh)
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, object);
+      const captureObject = displayObjectHasVisiblePixels(mesh)
         ? mesh
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
+        : displayObjectHasVisiblePixels(liveRenderObject)
         ? liveRenderObject
         : null;
       if (!captureObject) continue;
@@ -8629,10 +8441,10 @@ export class GlobalEffectsCompositor {
 
     for (const mesh of this.#getPrimaryTileMeshesForFrame()) {
       const tileObject = fxmLinkedPlaceableFromDisplayObject(mesh);
-      const liveRenderObject = this.#resolveLiveSurfaceDisplayObject(mesh, tileObject);
-      const captureObject = this.#displayObjectContributesVisiblePixels(mesh)
+      const liveRenderObject = resolveLiveSurfaceDisplayObject(mesh, tileObject);
+      const captureObject = displayObjectHasVisiblePixels(mesh)
         ? mesh
-        : this.#displayObjectContributesVisiblePixels(liveRenderObject)
+        : displayObjectHasVisiblePixels(liveRenderObject)
         ? liveRenderObject
         : null;
       if (!captureObject) continue;
@@ -8678,8 +8490,11 @@ export class GlobalEffectsCompositor {
     const blockerObjects = this.#collectVisualBlockerSurfaceObjectsForLevelIds(blockerLevelIds, { includeTiles });
     if (!blockerObjects.length) return null;
 
+    this._levelBlockerFrameSerial = -1;
+    const renderer = canvas.app.renderer;
+    const failureRevision = getRenderTexturePassFailureRevision(renderer);
     const captured = this._captureSurfaceMaskTexture(blockerObjects, this._levelBlockerRT);
-    if (!captured) return null;
+    if (!captured || getRenderTexturePassFailureRevision(renderer) !== failureRevision) return null;
 
     this._levelBlockerFrameSerial = this._renderFrameSerial;
     this._levelBlockerFrameKey = cacheKey;
@@ -8828,12 +8643,23 @@ export class GlobalEffectsCompositor {
 
     const belowTokens = this.#filterWantsBelowTokens(filter) || this.#rowWantsBelowTokens(row);
     const belowTiles = this.#rowWantsBelowTiles(row);
-    if (!belowTokens && !belowTiles && this.#rowUsesCompositorSceneFilterSuppression(row)) return null;
+    if (
+      !belowTokens &&
+      !belowTiles &&
+      (this.#rowUsesCompositorSceneFilterSuppression(row) || this.#rowUsesDirectSceneFilterClip(row))
+    )
+      return null;
 
     const bundle = this.#getSceneStackMaskBundleForRow(row, "filters", { belowTokens, belowTiles });
     if (filter.__fxmStackOwnsSceneMask) {
       const requiredMask =
-        belowTokens && belowTiles ? bundle?.cutoutCombined : belowTokens ? bundle?.cutoutTokens : bundle?.cutoutTiles;
+        belowTokens && belowTiles
+          ? bundle?.cutoutCombined
+          : belowTokens
+          ? bundle?.cutoutTokens
+          : belowTiles
+          ? bundle?.cutoutTiles
+          : bundle?.base;
       if (!this.#canBindRenderTexture(requiredMask)) {
         this.#restoreGeneralSceneFilterMasks(filter);
         return null;
@@ -9142,7 +8968,6 @@ export class GlobalEffectsCompositor {
       restoreLevelBlockers = false,
       wantsBelowForeground = false,
       useCompositorSceneFilterSuppression = false,
-      useNativeWeatherOcclusion = false,
       weatherMaskTexture = null,
     } = {},
   ) {
@@ -9195,7 +9020,6 @@ export class GlobalEffectsCompositor {
       restoreLevelBlockers,
       wantsBelowForeground,
       useCompositorSceneFilterSuppression,
-      useNativeWeatherOcclusion,
       weatherMaskTexture,
     });
     if (!contribution) return unsupported;
@@ -9215,7 +9039,7 @@ export class GlobalEffectsCompositor {
     const rawTexture = this._aboveDarknessRawRT;
     if (!rawTexture || !this._particleMaskScratchRT || !this.#clearRenderTexture(rawTexture)) return false;
     const presentation = this.#prepareFilterPresentationPass(runtime.fx, FILTER_PRESENTATION_PASSES.ABOVE_DARKNESS);
-    if (!presentation.supported || presentation.skip) {
+    if (presentation.skip) {
       presentation.cleanup?.();
       return false;
     }
@@ -9227,8 +9051,6 @@ export class GlobalEffectsCompositor {
       const rendered = canvas.particleeffects?.renderStackParticle?.(row.uid, rawTexture, {
         clear: false,
         respectBelowTilesMask: true,
-        respectNativeOcclusion: false,
-        respectWeatherReveal: false,
         maskTextureOverride: options.selectedParticleMaskOverride ?? maskTextureOverride,
       });
       if (!rendered) return false;
@@ -9252,7 +9074,6 @@ export class GlobalEffectsCompositor {
       wantsBelowForeground = false,
       useCompositorSceneFilterSuppression = false,
       useCompositorSceneParticleSuppression = false,
-      useNativeWeatherOcclusion = false,
       weatherMaskTexture = null,
     } = {},
   ) {
@@ -9260,16 +9081,6 @@ export class GlobalEffectsCompositor {
     const rawTexture = this._aboveDarknessRawRT;
     const scratchTexture = this._particleMaskScratchRT;
     const nextTarget = () => (current === rawTexture ? scratchTexture : rawTexture);
-
-    if (useNativeWeatherOcclusion) {
-      const target = nextTarget();
-      if (!this.#clearRenderTexture(target)) return null;
-      const applied = this.#overlayTextureWithWeatherOcclusion(current, target, {
-        clipToScene: false,
-        occlusionElevation: this.#resolveOcclusionElevationForRow(row),
-      });
-      if (applied) current = target;
-    }
 
     let levelCompositeHandlesForeground = false;
     if (rowUsesSelectedSurfaceMask) {
@@ -9322,117 +9133,6 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Return the shared native weather occlusion filter used for compositor-owned filter passes.
-   *
-   * @returns {PIXI.Filter|null}
-   */
-  #getWeatherOcclusionFilter(occlusionElevation = null) {
-    if (!canUseNativeWeatherOcclusionStackPass()) return null;
-
-    const factory = CONFIG?.fxmaster?.WeatherOcclusionMaskFilterNS;
-    const occlusionTexture = canvas?.masks?.depth?.renderTexture ?? null;
-    if (!factory?.create || !occlusionTexture) return null;
-
-    let filter = this._weatherOcclusionFilter;
-    if (!filter || filter.destroyed) {
-      filter = factory.create({ occlusionTexture });
-      filter.blendMode = PIXI.BLEND_MODES.NORMAL;
-      this._weatherOcclusionFilter = filter;
-    }
-
-    try {
-      filter.enabled = true;
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    try {
-      filter.occlusionTexture = occlusionTexture;
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    try {
-      if (filter.uniforms && "occlusionTexture" in filter.uniforms) filter.uniforms.occlusionTexture = occlusionTexture;
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    try {
-      const elevation = Number.isFinite(Number(occlusionElevation))
-        ? Number(occlusionElevation)
-        : Number(canvas?.particleeffects?.elevation);
-      filter.elevation = Number.isFinite(elevation) ? elevation : Infinity;
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-
-    return filter;
-  }
-
-  /**
-   * Composite a rendered filter result back over the current source frame while delegating Restricts Weather suppression to Foundry's native WeatherOcclusionMaskFilter.
-   *
-   * The source frame is left intact underneath the occluded tile footprint, so hovered or token-revealed Restricts Weather roofs reveal the unfiltered scene below instead of the filtered result.
-   *
-   * @param {PIXI.Texture|PIXI.RenderTexture|null} texture
-   * @param {PIXI.RenderTexture|null} output
-   * @param {{ clipToScene?: boolean }} [options]
-   * @returns {boolean}
-   */
-  #overlayTextureWithWeatherOcclusion(texture, output, { clipToScene = false, occlusionElevation = null } = {}) {
-    const renderer = canvas?.app?.renderer;
-    const container = this._filterPassContainer;
-    const sprite = this._filterPassSprite;
-    const filter = this.#getWeatherOcclusionFilter(occlusionElevation);
-    if (!renderer || !container || !sprite || !texture || !output || !filter) return false;
-
-    const sceneClip = clipToScene ? this.#updateFilterPassSceneClipMask() : null;
-    const { width, height } = this.#getViewportMetrics();
-
-    sprite.texture = texture;
-    sprite.position.set(0, 0);
-    sprite.scale.set(1, 1);
-    sprite.width = width;
-    sprite.height = height;
-    const filterList = this._singleFilterList ?? (this._singleFilterList = [null]);
-    filterList[0] = filter;
-    sprite.filters = filterList;
-
-    container.position.set(0, 0);
-    container.scale.set(1, 1);
-    container.rotation = 0;
-    container.skew?.set?.(0, 0);
-    container.pivot?.set?.(0, 0);
-    container.visible = true;
-    container.renderable = true;
-
-    const priorMask = sprite.mask ?? null;
-    try {
-      sprite.mask = sceneClip && !sceneClip.destroyed ? sceneClip : null;
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-
-    try {
-      renderer.render(container, {
-        renderTexture: output,
-        clear: false,
-        skipUpdateTransform: false,
-      });
-      return true;
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-      return false;
-    } finally {
-      sprite.filters = null;
-      if (this._singleFilterList) this._singleFilterList[0] = null;
-      try {
-        sprite.mask = priorMask ?? null;
-      } catch (err) {
-        logger.debug("FXMaster:", err);
-      }
-    }
-  }
-
-  /**
    * Return whether a tile restricts the requested FX pipeline.
    *
    * @param {Tile|null|undefined} tile
@@ -9458,15 +9158,19 @@ export class GlobalEffectsCompositor {
     return false;
   }
 
+  /** Return the shared prefix of tile restrictions above a row. */
+  #weatherTilesAboveRow(row, kind) {
+    return this._weatherTileSubsetsFrameCache?.get(row?.uid)?.[kind] ?? null;
+  }
+
   /**
-   * Return a frame-local mask containing only the currently revealed portions of active Restricts Weather / FXMaster-restricting tiles.
+   * Return the current tile restriction mask for an effect row.
    *
-   * Core Restricts Weather is an under-tile suppressor for both particles and filters. FXMaster's per-pipeline tile flags feed the same restoration path independently so transparent portions of a restricting tile keep suppressing only the requested effect type.
-   *
-   * @param {"particles"|"filters"} [kind="particles"]
-   * @returns {PIXI.RenderTexture|null}
+   * @param {"particles"|"filters"} [kind="particles"] Restriction pipeline.
+   * @param {object|null} [row=null] Ordered effect row.
+   * @returns {PIXI.RenderTexture|null} Coverage of restricting tiles above the effect.
    */
-  _getRestrictWeatherTilesMaskTexture(kind = "particles") {
+  _getRestrictWeatherTilesMaskTexture(kind = "particles", row = null) {
     const normalizedKind = kind === "filters" ? "filters" : "particles";
     const frameSerialKey =
       normalizedKind === "filters"
@@ -9478,8 +9182,20 @@ export class GlobalEffectsCompositor {
         : "_weatherRestrictTilesParticleFrameTexture";
     const rtKey = normalizedKind === "filters" ? "_weatherRestrictTilesFilterRT" : "_weatherRestrictTilesParticleRT";
 
-    if (this[frameSerialKey] === this._renderFrameSerial) {
+    const subset = this.#weatherTilesAboveRow(row, normalizedKind);
+    const stackTiles = subset?.ids;
+    const maskMode = this.#rowWantsBelowTiles(row) ? "solid" : "weatherReveal";
+    const subsetKey = `${maskMode}:${subset?.key ?? ""}`;
+    const subsetProperty = `${frameTextureKey}Subset`;
+    if (this[frameSerialKey] === this._renderFrameSerial && this[subsetProperty] === subsetKey) {
       return this[frameTextureKey] ?? null;
+    }
+    this[subsetProperty] = subsetKey;
+    if (!stackTiles?.size) {
+      this[frameSerialKey] = this._renderFrameSerial;
+      this[frameTextureKey] = null;
+      if (normalizedKind === "filters") this._weatherMaskReuse?.clear();
+      return null;
     }
 
     const remember = (value) => {
@@ -9489,18 +9205,30 @@ export class GlobalEffectsCompositor {
     };
 
     const rt = this[rtKey] ?? null;
-    if (!rt || !this.#hasActiveRestrictWeatherTiles(normalizedKind)) return remember(null);
+    if (!rt || !this.#hasActiveRestrictWeatherTiles(normalizedKind)) {
+      if (normalizedKind === "filters") this._weatherMaskReuse?.clear();
+      return remember(null);
+    }
+
+    const reuse = normalizedKind === "filters" ? (this._weatherMaskReuse ??= new WeatherMaskReuse(this)) : null;
+    const cached = reuse?.find(row, rt, subset, maskMode);
+    if (cached) return remember(cached);
 
     try {
       repaintTilesMaskInto(rt, {
-        mode: "weatherReveal",
+        mode: maskMode,
+        tileIds: stackTiles,
         eraseUpperCoverage: false,
         restrictionKind: normalizedKind,
         shouldIncludeTile: (tile) =>
-          this.#tileRestrictsWeatherForKind(tile, normalizedKind) && this.#tileIsActiveOnCanvas(tile),
+          stackTiles.has(tile.document?.id ?? tile.id) &&
+          this.#tileRestrictsWeatherForKind(tile, normalizedKind) &&
+          this.#tileIsActiveOnCanvas(tile),
       });
+      reuse?.remember(row, rt, subset);
       return remember(rt);
     } catch (err) {
+      reuse?.clear();
       logger.debug("FXMaster:", err);
       return remember(null);
     }
@@ -9579,6 +9307,7 @@ export class GlobalEffectsCompositor {
   #restoreFromTextureMask(maskTexture, source, output) {
     if (!maskTexture || !source || !output) return;
 
+    const useMaskAlpha = maskTexture.__fxmasterCoverageKind === "tiles";
     let sourceTexture = source;
     let maskSourceTexture = maskTexture;
     if (this.#texturesShareBaseTexture(sourceTexture, output)) {
@@ -9593,7 +9322,16 @@ export class GlobalEffectsCompositor {
     }
 
     const restore = (this._textureMaskRestore ??= new TextureMaskRestore());
-    if (restore.render(canvas?.app?.renderer, maskSourceTexture, sourceTexture, output, this.#getViewportMetrics()))
+    if (
+      restore.render(
+        canvas?.app?.renderer,
+        maskSourceTexture,
+        sourceTexture,
+        output,
+        this.#getViewportMetrics(),
+        useMaskAlpha,
+      )
+    )
       return;
 
     const container = this._tileRestoreContainer;
@@ -9627,14 +9365,18 @@ export class GlobalEffectsCompositor {
     sprite.visible = true;
     sprite.renderable = true;
 
+    const previousMask = sprite.mask;
     try {
-      canvas.app.renderer.render(container, {
+      if (useMaskAlpha) sprite.mask = restore.getAlphaSpriteMask(mask);
+      renderTexturePass(canvas.app.renderer, container, {
         renderTexture: output,
         clear: false,
         skipUpdateTransform: false,
       });
     } catch (err) {
       logger.debug("FXMaster:", err);
+    } finally {
+      if (useMaskAlpha) sprite.mask = previousMask;
     }
   }
 
@@ -9689,6 +9431,9 @@ export class GlobalEffectsCompositor {
   _syncLiveLevelSurfaceState({ presyncedCoreState = false } = {}) {
     if (this._liveLevelSurfaceStateSyncedFrameSerial === this._renderFrameSerial) return true;
 
+    this._captureTransformTargets.clear();
+    this.#strictSurfaceSearch = null;
+
     try {
       const result = syncCanvasLiveLevelSurfaceState({ presyncedCoreState });
       if (result?.ready !== true) return false;
@@ -9727,6 +9472,8 @@ export class GlobalEffectsCompositor {
       this._dynamicCoverageSignature = null;
       return;
     }
+
+    this._captureTransformTargets.clear();
 
     let coverage;
     try {
@@ -9769,72 +9516,6 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Return whether above-darkness particles should use the live particle band.
-   *
-   * @param {Scene|null|undefined} scene
-   * @returns {boolean}
-   */
-  #aboveDarknessParticlesUseLiveBand(scene) {
-    return !this.#effectsOverVisionEnabled() && getSceneDarknessLevel(scene) > ACTIVE_DARKNESS_EPSILON;
-  }
-
-  /**
-   * Return whether the committed particle runtime renders in the live above-darkness particle band.
-   *
-   * @param {object|null|undefined} row
-   * @param {boolean} useLiveBand
-   * @returns {boolean}
-   */
-  #rowRendersInLiveAboveDarknessParticleBand(row, useLiveBand) {
-    if (!useLiveBand || row?.kind !== "particle") return false;
-    const runtime = this.#resolveParticleRuntime(row.uid);
-    return (
-      (runtime?.layerLevel ?? row.layerLevel) === "aboveDarkness" &&
-      !this.#particleSupportsAboveDarknessPresentation(runtime)
-    );
-  }
-
-  #rowsHaveLiveAboveDarknessParticle(rows, useLiveBand) {
-    if (!useLiveBand) return false;
-    for (const row of rows ?? []) {
-      if (this.#rowRendersInLiveAboveDarknessParticleBand(row, useLiveBand) && this.#rowHasRenderableRuntime(row))
-        return true;
-    }
-    return false;
-  }
-
-  /**
-   * Return whether the Foundry grid remains outside stack composition for the frame.
-   *
-   * @param {Array<object>} rows
-   * @param {boolean} useLiveBand
-   * @returns {boolean}
-   */
-  #gridShouldRemainLiveForRows(rows, useLiveBand) {
-    if (!this.#gridCompositingEnabled() || !useLiveBand) return false;
-    const orderedRows = Array.isArray(rows) ? rows : [];
-    const gridIndex = orderedRows.findIndex((row) => this.#rowIsFoundryGrid(row));
-    if (gridIndex < 0) return false;
-
-    let firstLiveAboveDarknessParticle = Number.POSITIVE_INFINITY;
-    for (let index = 0; index < orderedRows.length; index++) {
-      const row = orderedRows[index];
-      if (this.#rowRendersInLiveAboveDarknessParticleBand(row, useLiveBand) && this.#rowHasRenderableRuntime(row)) {
-        firstLiveAboveDarknessParticle = Math.min(firstLiveAboveDarknessParticle, index);
-      }
-    }
-    if (!Number.isFinite(firstLiveAboveDarknessParticle) || gridIndex >= firstLiveAboveDarknessParticle) return false;
-
-    for (let index = 0; index < gridIndex; index++) {
-      const row = orderedRows[index];
-      if (!row || this.#rowIsSuppressionOperator(row) || this.#rowIsFoundryGrid(row)) continue;
-      if (this.#rowHasRenderableRuntime(row)) return false;
-    }
-
-    return true;
-  }
-
-  /**
    * Collect ordered rows for the current compositor pass, including transient rows that remain visible during fade-out.
    *
    * @param {Scene|null|undefined} scene
@@ -9842,16 +9523,7 @@ export class GlobalEffectsCompositor {
    */
   _collectRenderableRows(scene) {
     const orderedRows = getOrderedEnabledEffectRenderRows(scene, { clone: false });
-    const useLiveAboveDarknessBand = this.#aboveDarknessParticlesUseLiveBand(scene);
-    const keepGridLive = this.#gridShouldRemainLiveForRows(orderedRows, useLiveAboveDarknessBand);
-    if (keepGridLive) this.#restoreLiveGridMeshVisibility();
-
-    const rows = orderedRows.filter(
-      (row) =>
-        !this.#rowRendersInLiveAboveDarknessParticleBand(row, useLiveAboveDarknessBand) &&
-        !(keepGridLive && this.#rowIsFoundryGrid(row)) &&
-        this.#rowHasRenderableRuntime(row),
-    );
+    const rows = orderedRows.filter((row) => this.#rowHasRenderableRuntime(row));
     const known = this.#clearFrameSetProperty("_collectRenderableRowsKnownFrameSet");
     for (const row of rows) {
       if (row?.uid) known.add(row.uid);
@@ -9861,7 +9533,6 @@ export class GlobalEffectsCompositor {
     transientRows.length = 0;
     const collectTransientRows = (sourceRows) => {
       for (const row of sourceRows ?? []) {
-        if (this.#rowRendersInLiveAboveDarknessParticleBand(row, useLiveAboveDarknessBand)) continue;
         if (row?.uid && !known.has(row.uid) && this.#rowHasRenderableRuntime(row)) transientRows.push(row);
       }
     };
@@ -9884,10 +9555,7 @@ export class GlobalEffectsCompositor {
 
     if (!transientRows.length) {
       const hasEffectRow = rows.some((row) => row?.kind === "particle" || row?.kind === "filter");
-      const hasGridSupportRow =
-        rows.some((row) => this.#rowIsFoundryGrid(row)) &&
-        this.#rowsHaveLiveAboveDarknessParticle(orderedRows, useLiveAboveDarknessBand);
-      return hasEffectRow || hasGridSupportRow ? rows : [];
+      return hasEffectRow ? rows : [];
     }
     transientRows.sort(
       (a, b) => (a.renderIndex ?? Number.MAX_SAFE_INTEGER) - (b.renderIndex ?? Number.MAX_SAFE_INTEGER),
@@ -9926,7 +9594,7 @@ export class GlobalEffectsCompositor {
     sprite.height = height;
     sprite.filters = null;
 
-    renderer.render(sprite, {
+    renderTexturePass(renderer, sprite, {
       renderTexture: output,
       clear: false,
       skipUpdateTransform: false,
@@ -9963,7 +9631,7 @@ export class GlobalEffectsCompositor {
     filter.__fxmTargetWorldTransform = targetMatrix;
 
     try {
-      renderer.render(sprite, {
+      renderTexturePass(renderer, sprite, {
         renderTexture: output,
         clear: false,
         skipUpdateTransform: false,
@@ -10026,7 +9694,7 @@ export class GlobalEffectsCompositor {
     filter.__fxmTargetWorldTransform = targetMatrix;
 
     try {
-      renderer.render(container, {
+      renderTexturePass(renderer, container, {
         renderTexture: output,
         clear: false,
         skipUpdateTransform: false,
@@ -10055,6 +9723,35 @@ export class GlobalEffectsCompositor {
   _present(texture, { maskOutput = true } = {}) {
     const sprite = this._displaySprite;
     if (!sprite) return;
+
+    if (this._primaryFrame) {
+      const frame = this._primaryFrame;
+      const { width, height } = this.#getViewportMetrics();
+      const container = this._displayContainer;
+      container.transform.setFromMatrix(PIXI.Matrix.IDENTITY);
+      sprite.texture = texture;
+      sprite.position.set(0, 0);
+      sprite.scale.set(1, 1);
+      sprite.width = width;
+      sprite.height = height;
+      sprite.visible = true;
+      sprite.renderable = true;
+      if (maskOutput) this.#updateSceneClipMask();
+      else sprite.mask = null;
+      fxmUpdateDisplayObjectWorldTransform(container);
+      try {
+        renderTexturePass(frame.renderer, sprite, {
+          renderTexture: frame.target,
+          clear: false,
+          skipUpdateTransform: false,
+        });
+        frame.presented = true;
+      } finally {
+        sprite.visible = false;
+        sprite.renderable = false;
+      }
+      return;
+    }
 
     this.#attachDisplayContainer();
 
@@ -10109,7 +9806,7 @@ export class GlobalEffectsCompositor {
   #presentAboveDarkness(texture) {
     if (
       !this.#canBindRenderTexture(texture) ||
-      this.#effectsOverVisionEnabled() ||
+      this.#fogCompositingEnabled() ||
       getSceneDarknessLevel(canvas?.scene) <= ACTIVE_DARKNESS_EPSILON
     ) {
       this.#hideAboveDarknessOutput();
@@ -10149,6 +9846,7 @@ export class GlobalEffectsCompositor {
     container.renderable = true;
 
     this.#markDisplayParentRenderDirty({ parent: container.parent ?? null, structural: structureDirty });
+    if (this._primaryFrame) fxmUpdateDisplayObjectWorldTransform(container);
   }
 
   /**
@@ -10208,6 +9906,7 @@ export class GlobalEffectsCompositor {
     }
 
     if (!structural) return;
+    this._captureTransformTargets.clear();
     if (
       this._displayParentStructureDirtyFrame === this._renderFrameSerial &&
       this._displayParentStructureDirtyParent === parent
@@ -10270,12 +9969,12 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Return whether compositor output should render above Foundry visibility and fog.
+   * Return whether native fog participates in the ordered FX stack.
    *
    * @returns {boolean}
    */
-  #effectsOverVisionEnabled() {
-    return displayEffectsOverVision() === true;
+  #fogCompositingEnabled() {
+    return includeFoundryFogInFxStack();
   }
 
   /**
@@ -10359,7 +10058,7 @@ export class GlobalEffectsCompositor {
    *
    * @returns {void}
    */
-  syncVisionPresentationSetting() {
+  syncFogCompositingSetting() {
     this.#hideAboveDarknessOutput();
     this.#attachDisplayContainer();
     this.#resetOutputSpriteTransform();
@@ -10400,7 +10099,7 @@ export class GlobalEffectsCompositor {
       filterArea.height = height;
       mesh.filterArea = filterArea;
       mesh.updateTransform?.();
-      renderer.render(mesh, {
+      renderTexturePass(renderer, mesh, {
         renderTexture,
         clear: false,
         skipUpdateTransform: true,
@@ -10524,7 +10223,7 @@ export class GlobalEffectsCompositor {
     if (!primary || primary.destroyed) return objects;
 
     try {
-      primary.sortChildren?.();
+      if (primary.sortDirty) primary.sortChildren?.();
     } catch (err) {
       logger.debug("FXMaster:", err);
     }
@@ -10532,6 +10231,7 @@ export class GlobalEffectsCompositor {
     const primarySprite = primary.sprite ?? null;
     for (const child of primary.children ?? []) {
       if (!child || child.destroyed) continue;
+      if (child === this._primaryFramePass) continue;
       if (child === this._displayContainer || child === this._displaySprite || child === primarySprite) continue;
       if (child.visible === false || child.renderable === false) continue;
       objects.push(child);
@@ -10668,11 +10368,14 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Synchronize a capture tree once, retrying directly if the guarded update fails.
+   * Reuse the stage traversal for an unchanged capture tree, otherwise refresh capture transforms before rendering.
+   *
    * @param {PIXI.DisplayObject} target
    * @returns {void}
    */
   _syncCaptureTransforms(target) {
+    if (this._captureTransformTargets.has(target) && this.#stageTraversalIncludesCaptureTarget(target)) return;
+
     let synchronized = false;
     try {
       synchronized = fxmUpdateDisplayObjectWorldTransform(target);
@@ -10709,7 +10412,7 @@ export class GlobalEffectsCompositor {
     renderList.__fxmObjects = objects;
 
     try {
-      renderer.render(renderList, {
+      renderTexturePass(renderer, renderList, {
         renderTexture,
         clear: false,
         skipUpdateTransform: true,
@@ -10764,7 +10467,7 @@ export class GlobalEffectsCompositor {
     if (!rendered || rendered.destroyed) return objects;
 
     try {
-      rendered.sortChildren?.();
+      if (rendered.sortDirty) rendered.sortChildren?.();
     } catch (err) {
       logger.debug("FXMaster:", err);
     }
@@ -10777,6 +10480,7 @@ export class GlobalEffectsCompositor {
     for (const child of rendered.children ?? []) {
       if (!child || child.destroyed) continue;
       if (child === this.layer || child === this._displayContainer || child === this._displaySprite) continue;
+      if (includeFoundryFogInFxStack() && child === visibility) continue;
       if (interfaceGroup && child === interfaceGroup) break;
       if (child.visible === false || child.renderable === false) continue;
 
@@ -10789,12 +10493,24 @@ export class GlobalEffectsCompositor {
     return objects;
   }
 
-  /**
-   * Capture the rendered scene after Foundry visibility and fog but before interface layers.
-   *
-   * @param {PIXI.RenderTexture|null|undefined} renderTexture
-   * @returns {boolean}
-   */
+  /** Composite native visibility at the authored stack position. */
+  #captureFogIntoStackFrame(renderTexture) {
+    const visibility = canvas?.visibility;
+    const renderer = canvas?.app?.renderer;
+    if (
+      !visibility ||
+      visibility.destroyed ||
+      !renderer ||
+      visibility.visible === false ||
+      visibility.renderable === false
+    )
+      return false;
+    this._syncCaptureTransforms(visibility);
+    renderTexturePass(renderer, visibility, { renderTexture, clear: false, skipUpdateTransform: true });
+    return true;
+  }
+
+  /** Capture the rendered scene up to visibility, excluding fog when stacked separately. */
   #captureRenderedVisibilityBase(renderTexture) {
     const renderer = canvas?.app?.renderer;
     const rendered = canvas?.rendered ?? null;
@@ -10810,7 +10526,7 @@ export class GlobalEffectsCompositor {
     renderList.__fxmObjects = objects;
 
     try {
-      renderer.render(renderList, {
+      renderTexturePass(renderer, renderList, {
         renderTexture,
         clear: false,
         skipUpdateTransform: true,
@@ -10834,7 +10550,7 @@ export class GlobalEffectsCompositor {
     const renderer = canvas?.app?.renderer;
     if (!renderer || !renderTexture) return false;
 
-    if (this.#effectsOverVisionEnabled()) return this.#captureRenderedVisibilityBase(renderTexture);
+    if (this.#fogCompositingEnabled()) return this.#captureRenderedVisibilityBase(renderTexture);
 
     const target = this.#getBaseCaptureTarget();
     if (!target) return false;
@@ -10860,7 +10576,7 @@ export class GlobalEffectsCompositor {
     if (!this.#clearRenderTexture(renderTexture)) return false;
 
     try {
-      renderer.render(target, {
+      renderTexturePass(renderer, target, {
         renderTexture,
         clear: false,
         skipUpdateTransform: true,
@@ -10981,6 +10697,7 @@ export class GlobalEffectsCompositor {
           try {
             object.render?.(renderer);
           } catch (err) {
+            markRenderTexturePassFailure(renderer);
             logger.debug("FXMaster:", err);
           }
         }
@@ -11075,7 +10792,7 @@ export class GlobalEffectsCompositor {
    * @returns {PIXI.DisplayObject|null}
    */
   #getPreferredSceneMask() {
-    if (!this._forceGeneratedSceneClipFrame && !this.#effectsOverVisionEnabled()) {
+    if (!this._forceGeneratedSceneClipFrame && !this.#fogCompositingEnabled()) {
       const nativeMask = canvas?.masks?.scene ?? null;
       if (nativeMask && !nativeMask.destroyed) return nativeMask;
     }
@@ -11129,7 +10846,7 @@ export class GlobalEffectsCompositor {
   #getInsertionTarget(parent) {
     if (!parent) return null;
 
-    if (this.#effectsOverVisionEnabled() && parent === canvas?.rendered) {
+    if (this.#fogCompositingEnabled() && parent === canvas?.rendered) {
       const visibility = canvas?.visibility ?? null;
       if (visibility?.parent === parent) return visibility;
       const environment = canvas?.environment ?? null;
@@ -11149,7 +10866,7 @@ export class GlobalEffectsCompositor {
    * @returns {PIXI.Container|null}
    */
   #getDisplayParent() {
-    if (this.#effectsOverVisionEnabled()) {
+    if (this.#fogCompositingEnabled()) {
       const rendered = canvas?.rendered ?? null;
       if (rendered && !rendered.destroyed) return rendered;
     }
@@ -11237,6 +10954,7 @@ export class GlobalEffectsCompositor {
    * @returns {void}
    */
   #attachDisplayContainer() {
+    if (this._primaryFrame) return;
     const container = this._displayContainer;
     const parent = this.#getDisplayParent();
     if (!container || !parent) return;
@@ -11456,23 +11174,37 @@ export class GlobalEffectsCompositor {
 
     const quad = projectRectToQuad(stageMatrix, sceneRect, (this._filterPassSceneQuad ??= new Float32Array(8)));
     const bounds = projectedQuadBounds(quad, (this._filterPassSceneBounds ??= {}));
+    const aligned = matrixPreservesAxisAlignment(stageMatrix);
+    const hasArea = bounds.width > 0 && bounds.height > 0;
+    const previous = (this._filterPassClipState ??= { corners: new Float32Array(8) });
+    const geometry = mask.geometry;
+    let redraw =
+      previous.mask !== mask ||
+      previous.geometry !== geometry ||
+      previous.revision !== geometry.dirty ||
+      previous.aligned !== aligned;
+    for (let index = 0; !redraw && index < quad.length; index++) redraw = previous.corners[index] !== quad[index];
 
-    mask.clear();
-    if (!(bounds.width > 0 && bounds.height > 0)) {
-      mask.visible = false;
-      return mask;
+    if (redraw) {
+      previous.mask = null;
+      mask.clear();
+      if (hasArea) {
+        mask.beginFill(0xffffff, 1);
+        if (aligned) mask.drawRect(bounds.left, bounds.top, bounds.width, bounds.height);
+        else {
+          mask.lineStyle(2, 0xffffff, 1);
+          mask.drawPolygon(...quad);
+        }
+        mask.endFill();
+      }
+      previous.corners.set(quad);
+      previous.aligned = aligned;
+      previous.geometry = geometry;
+      previous.revision = geometry.dirty;
+      previous.mask = mask;
     }
-
-    mask.beginFill(0xffffff, 1);
-    if (matrixPreservesAxisAlignment(stageMatrix)) {
-      mask.drawRect(bounds.left, bounds.top, bounds.width, bounds.height);
-    } else {
-      mask.lineStyle(2, 0xffffff, 1);
-      mask.drawPolygon(...quad);
-    }
-    mask.endFill();
     mask.visible = false;
-    mask.renderable = true;
+    if (hasArea) mask.renderable = true;
     return mask;
   }
 
@@ -11621,6 +11353,18 @@ export class GlobalEffectsCompositor {
       if (!this.#canBindRenderTexture(rt)) return true;
       return !renderTextureMatches(rt, width, height, resolution);
     };
+
+    if (this._primaryFrame) {
+      const metrics = this._primaryFrame.metrics;
+      if (
+        !this.#canBindRenderTexture(this._primaryFrameBackupRT) ||
+        !renderTextureMatches(this._primaryFrameBackupRT, metrics.width, metrics.height, metrics.resolution)
+      ) {
+        this._primaryFrameBackupRT?.destroy?.(true);
+        this._primaryFrameBackupRT = PIXI.RenderTexture.create(metrics);
+        this.#configureRenderTexture(this._primaryFrameBackupRT);
+      }
+    }
 
     if (needsResize(this._baseRT)) {
       try {
@@ -11800,6 +11544,7 @@ export class GlobalEffectsCompositor {
 
     for (const key of ["_weatherRestrictTilesParticleRT", "_weatherRestrictTilesFilterRT"]) {
       if (!needsResize(this[key])) continue;
+      this._weatherMaskReuse?.clear();
       try {
         this[key]?.destroy?.(true);
       } catch (err) {
@@ -11873,6 +11618,9 @@ export class GlobalEffectsCompositor {
    * @returns {void}
    */
   #destroyRenderTextures() {
+    this._weatherMaskReuse?.clear();
+    this._primaryFrameBackupRT?.destroy?.(true);
+    this._primaryFrameBackupRT = null;
     this._textureMaskRestore?.destroy();
     this._textureMaskRestore = null;
     this._binaryMaskPass?.destroy();

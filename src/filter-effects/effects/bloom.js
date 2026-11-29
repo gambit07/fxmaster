@@ -1,4 +1,5 @@
-import { FXMasterFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
+import { FXMasterProgramFilter } from "../effect-program.js";
+import { FXMasterSceneFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
 import fragment from "../shaders/bloom.frag";
 import { MAX_EDGES } from "../../constants.js";
 import { clampRange } from "../../utils.js";
@@ -9,7 +10,7 @@ import { logger } from "../../logger.js";
  * -----------
  * Scene/region post-process bloom with thresholded bright-pass, separable blur, and additive upsample. Supports region masks, strength, and fade metadata (analytic rect/ellipse or polygon with SDF/edges) provided by the layer.
  */
-export class BloomFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
+export class BloomFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgramFilter) {
   /**
    * Construct a BloomFilter with defaults and uniform wiring. Initializes mask uniforms, fade controls, and effect parameters.
    * @param {object} [options={}] - Initial filter options.
@@ -123,21 +124,5 @@ export class BloomFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
    */
   stop({ durationMs = 3000, skipFading } = {}) {
     return this.stopWithUniformFade({ uniformKey: "strength", durationMs, skipFading });
-  }
-
-  /**
-   * Run the filter with FXMaster's apply lock and scene-rect area.
-   * @param {PIXI.FilterSystem} filterSystem - Filter system.
-   * @param {PIXI.RenderTexture} input - Input texture.
-   * @param {PIXI.RenderTexture} output - Output texture.
-   * @param {PIXI.CLEAR_MODES|boolean} clear - Clear flag.
-   * @param {object} currentState - Filter state.
-   * @returns {void}
-   */
-  apply(filterSystem, input, output, clear, currentState) {
-    return this.applyWithLock(filterSystem, input, output, clear, currentState, {
-      area: "sceneRect",
-      setDeviceToCss: false,
-    });
   }
 }

@@ -99,7 +99,7 @@ export class ParticleEffectsManagement extends FXMasterBaseFormV2 {
         return lA.localeCompare(lB, undefined, { sensitivity: "base", numeric: true });
       })
       .reduce((groups, [type, cls]) => {
-        const grp = cls.group;
+        const grp = String(cls.group || "other");
         const isExpanded = groups[grp]?.expanded || Object.keys(activeEffects).includes(type);
         return {
           ...groups,
@@ -461,14 +461,7 @@ export class ParticleEffectsManagement extends FXMasterBaseFormV2 {
   }
 
   async close(options) {
-    const passiveEffects = {};
-
-    for (const [type, effectDB] of Object.entries(CONFIG.fxmaster.particleEffects)) {
-      passiveEffects[type] = FXMasterBaseFormV2.gatherFilterOptions(effectDB, this.element);
-      if (passiveEffects[type] && typeof passiveEffects[type] === "object") delete passiveEffects[type].levels;
-    }
-
-    await game.settings.set(packageId, "passiveParticleConfig", passiveEffects);
+    await this._savePassiveEffectOptions("passiveParticleConfig", CONFIG.fxmaster.particleEffects);
     return super.close(options);
   }
 

@@ -1,4 +1,5 @@
-import { FXMasterFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
+import { FXMasterProgramFilter } from "../effect-program.js";
+import { FXMasterSceneFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
 import fragment from "../shaders/screen-shake.frag";
 import { MAX_EDGES } from "../../constants.js";
 import { clamp01, clampRange } from "../../utils.js";
@@ -78,7 +79,7 @@ function smoothNoise(value, seed) {
 /**
  * ScreenShakeFilter displaces the FXMaster compositor input with a decaying smooth-noise offset.
  */
-export class ScreenShakeFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
+export class ScreenShakeFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgramFilter) {
   /**
    * Construct a ScreenShakeFilter with mask and displacement uniforms.
    *
@@ -366,23 +367,6 @@ export class ScreenShakeFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
         this._screenShakeTick = null;
         this._setShakeOffset(0, 0, 1, 0, 0, 0);
       },
-    });
-  }
-
-  /**
-   * Apply the filter with scene-rect locking.
-   *
-   * @param {PIXI.FilterSystem} filterSystem Filter system.
-   * @param {PIXI.RenderTexture} input Input texture.
-   * @param {PIXI.RenderTexture} output Output texture.
-   * @param {PIXI.CLEAR_MODES|boolean} clear Clear flag.
-   * @param {object} currentState Current filter state.
-   * @returns {void}
-   */
-  apply(filterSystem, input, output, clear, currentState) {
-    return this.applyWithLock(filterSystem, input, output, clear, currentState, {
-      area: "sceneRect",
-      setDeviceToCss: false,
     });
   }
 

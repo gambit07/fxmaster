@@ -1,7 +1,6 @@
 <form class="fxmaster-v2-form" data-fxm-kind="{{kind}}">
   <div class="fxmaster-v2-body" style="gap: 0.75rem;">
     <p class="notes" style="margin: 0;">{{localize hintKey}}</p>
-
     <div class="fxmaster-visibility-list-scroll">
       {{#each groups}}
         <h3 class="fxmaster-visibility-group-title" style="margin: 0;">{{localize label}}</h3>
@@ -31,6 +30,8 @@
 
               <button type="button"
                       data-action="toggle"
+                      aria-label="{{localize 'FXMASTER.Common.HideEffects'}} · {{localize label}}"
+                      aria-pressed="{{#if isHidden}}true{{else}}false{{/if}}"
                       data-type="{{type}}"
                       data-mode="{{#if isHidden}}unhide{{else}}hide{{/if}}"
                       style="background:none; border:none; cursor:pointer;">

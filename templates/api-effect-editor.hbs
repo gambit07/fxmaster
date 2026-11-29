@@ -7,14 +7,14 @@
         class="fxmaster-particles-row open"
         data-type="{{type}}"
         data-action="toggleCollapse"
-        title="{{label}}"
+        data-tooltip="{{label}}"
       >
         <div class="fxmaster-particle-name">
           {{#if iconImg}}
             <img class="fxmaster-particle-icon"
                  src="{{iconImg}}"
                  width="30" height="30"
-                 alt="{{label}} Icon">
+                 alt="">
           {{else}}
             <i class="fa-solid fa-circle-notch"></i>
           {{/if}}
@@ -141,7 +141,7 @@
         class="fxmaster-filters-row open"
         data-type="{{type}}"
         data-action="toggleCollapse"
-        title="{{label}}"
+        data-tooltip="{{label}}"
       >
         <div class="fxmaster-filter-name">
           <i class="fxmaster-filter-icon {{iconClass}}" aria-hidden="true"></i>

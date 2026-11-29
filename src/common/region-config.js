@@ -1,14 +1,22 @@
+import { DetachedWindowFitMixin } from "./detached-window-fit.js";
 import { isSoundFxParameterVisible } from "../handlebars-helpers.js";
 import { logger } from "../logger.js";
 import { packageId } from "../constants.js";
 import { invalidateEffectStackCache } from "./effect-stack.js";
 import { FilterEffectsSceneManager } from "../filter-effects/filter-effects-scene-manager.js";
 import { refreshSceneParticlesSuppressionMasks } from "../particle-effects/particle-effects-scene-manager.js";
-import { getRegionPlaceableOrDocumentAdapter, resolveDarknessActivationEnabled } from "../utils.js";
-import { configureNormalizedRegionRangeInputs } from "../utils/region-schema.js";
+import {
+  addDeletionKey,
+  getRegionPlaceableOrDocumentAdapter,
+  resolveDarknessActivationEnabled,
+  fxmReadDocumentSnapshotCompat,
+} from "../utils.js";
+import { configureNormalizedRegionRangeInputs, configureRegionSoundScope } from "../utils/region-schema.js";
 import { configureCompassDirectionInputs, wireCompassDirectionOutputs } from "./compass-direction.js";
 import { wireMinuteLabelOutputs } from "./parameter-label-output.js";
+import { styleRegionEffectFields } from "./region-effect-controls.js";
 import { wireRangeInputBehavior } from "./range-input.js";
+import { storedRangeInputValue } from "./effect-parameter-normalization.js";
 
 function isColorPickerEditEvent(event) {
   const target = event?.target;
@@ -19,108 +27,55 @@ function isColorPickerEditEvent(event) {
   return tag === "input" && String(target?.type ?? "").toLowerCase() === "color";
 }
 
-export class CommonRegionBehaviorConfig extends foundry.applications.sheets.RegionBehaviorConfig {
+export class CommonRegionBehaviorConfig extends DetachedWindowFitMixin(
+  foundry.applications.sheets.RegionBehaviorConfig,
+) {
   static PARTS = foundry.utils.mergeObject(super.PARTS, { form: { scrollable: [""] } }, { inplace: false });
   static FXMASTER_DETACHED_WINDOW_FIT = true;
 
-  /**
-   * Localization key for the primary fieldset legend. Override in subclasses when grouping is required.
-   *
-   * @type {string|null}
-   */
-  static FIELDSET_LEGEND_I18N = null;
+  #expandedEffects = new Map();
+  #paintDrafts = new Map();
+  #submitting = false;
 
-  /**
-   * Return whether the application is hosted in a Foundry V14 detached window.
-   *
-   * @returns {boolean}
-   */
-  _fxmIsDetachedHost() {
-    const element = this.element?.[0] ?? this.element ?? null;
-    const doc = element?.ownerDocument ?? null;
-    return !!this.window?.windowId || !!doc?.body?.classList?.contains?.("detached");
+  /** Read physical slider edits before Foundry validates the behavior data for preview or submission. */
+  _processFormData(event, form, formData) {
+    const data = super._processFormData(event, form, formData);
+    if (!data.system) return data;
+    for (const input of form.querySelectorAll('[name^="system."][data-fxm-stored-range]')) {
+      const key = input.name.slice("system.".length);
+      if (!Object.hasOwn(data.system, key)) continue;
+      const field = this.document.system.schema.fields[key];
+      data.system[key] = storedRangeInputValue(field.fxmParameterConfig, input, data.system[key]);
+    }
+    return data;
   }
 
-  /**
-   * Return the browser window which owns the rendered application element.
-   *
-   * @returns {Window}
-   */
-  _fxmHostWindow() {
-    const element = this.element?.[0] ?? this.element ?? null;
-    return element?.ownerDocument?.defaultView ?? globalThis.window;
+  /** Refresh Sound FX choices after a rule edit, preserving other unsaved behavior fields. */
+  refreshSoundFxChoices() {
+    configureRegionSoundScope(this.element, this.document, true);
+    this._wireFxmasterConditionalVisibility(this.element);
   }
 
-  /**
-   * Resize the Region behavior menu to fill a Foundry V14 detached browser window.
-   *
-   * @returns {void}
-   */
-  _fxmUpdateDetachedWindowFit() {
-    const element = this.element?.[0] ?? this.element ?? null;
-    if (!element?.classList) return;
-
-    const enabled = this.constructor.FXMASTER_DETACHED_WINDOW_FIT === true && this._fxmIsDetachedHost();
-    if (!enabled) {
-      this._fxmDisableDetachedWindowFit();
-      return;
-    }
-
-    element.classList.add("fxmaster-detached-fit");
-    const win = this._fxmHostWindow();
-
-    if (this._fxmDetachedFitWindow !== win) {
-      try {
-        this._fxmDetachedFitAbort?.abort?.();
-      } catch (err) {
-        logger.debug("FXMaster:", err);
-      }
-      const ac = new AbortController();
-      this._fxmDetachedFitAbort = ac;
-      this._fxmDetachedFitWindow = win;
-      win.addEventListener("resize", () => this._fxmApplyDetachedWindowFit(), { passive: true, signal: ac.signal });
-    }
-
-    this._fxmApplyDetachedWindowFit();
+  /** Retain brush edits across tool switches and renders of this sheet. */
+  getRegionPaintDraft(key, create) {
+    if (!this.rendered || this.#submitting) return null;
+    if (!this.#paintDrafts.has(key)) this.#paintDrafts.set(key, create());
+    return this.#paintDrafts.get(key);
   }
 
-  /**
-   * Apply the current detached browser-window dimensions to the application frame.
-   *
-   * @returns {void}
-   */
-  _fxmApplyDetachedWindowFit() {
-    if (this.constructor.FXMASTER_DETACHED_WINDOW_FIT !== true || !this._fxmIsDetachedHost()) return;
-    const win = this._fxmHostWindow();
-    const width = Math.max(320, Math.floor(win?.innerWidth ?? 0));
-    const height = Math.max(240, Math.floor(win?.innerHeight ?? 0));
-    try {
-      this.setPosition?.({ top: 0, left: 0, width, height });
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-  }
-
-  /**
-   * Remove detached browser-window fit state.
-   *
-   * @returns {void}
-   */
-  _fxmDisableDetachedWindowFit() {
-    const element = this.element?.[0] ?? this.element ?? null;
-    element?.classList?.remove?.("fxmaster-detached-fit");
-    try {
-      this._fxmDetachedFitAbort?.abort?.();
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    this._fxmDetachedFitAbort = null;
-    this._fxmDetachedFitWindow = null;
+  /** Release edit previews after a successful submit or a window close. */
+  #releasePaintDrafts() {
+    for (const draft of this.#paintDrafts.values()) draft.dispose();
+    this.#paintDrafts.clear();
   }
 
   /** @override */
   async _onRender(...args) {
     await super._onRender?.(...args);
+    if (!this.isEditable) {
+      for (const disclosure of this.element.querySelectorAll(".fxmaster-region-disclosure"))
+        disclosure.disabled = false;
+    }
     this._fxmUpdateDetachedWindowFit();
   }
 
@@ -140,6 +95,7 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
     const rendered = await super._renderHTML(context, options);
     this._clearRegionFormListeners();
     rendered.form.classList.add("scrollable");
+    configureRegionSoundScope(rendered.form, this.document);
     this._configureNormalizedRangeInputs(rendered.form);
     this._configureCompassDirectionInputs(rendered.form);
     this._configureInfinitySymbolInputs(rendered.form);
@@ -156,16 +112,7 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
     this._wireFxmasterConditionalVisibility(rendered.form);
     this._wireLivePreview(rendered.form);
 
-    const legendKey = this.constructor.FIELDSET_LEGEND_I18N;
-    if (!legendKey) return rendered;
-
-    const wantLegend = game.i18n.localize(legendKey);
-    const fieldset = Array.from(rendered.form.querySelectorAll("fieldset")).find(
-      (fs) => fs.querySelector("legend")?.textContent.trim() === wantLegend,
-    );
-    if (!fieldset) return rendered;
-
-    this._groupByEnabled(fieldset);
+    styleRegionEffectFields(rendered.form, this, this.#expandedEffects);
     return rendered;
   }
 
@@ -256,13 +203,19 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
   }
 
   /**
-   * Store the authoritative source data before temporary live-preview edits.
-   * @returns {void}
+   * Store the behavior source while keeping independently authored flags outside the preview rollback.
+   * @param {object} data The expanded form data.
+   * @returns {boolean} Whether a source snapshot is available.
    */
-  _ensureLivePreviewSource() {
-    if (this._fxmLivePreviewSource) return;
-    const source = this.document?._source ?? this.document?.toObject?.(false) ?? {};
-    this._fxmLivePreviewSource = foundry.utils.deepClone(source);
+  _ensureLivePreviewSource(data) {
+    if (this._fxmLivePreviewSource) return true;
+    const source = fxmReadDocumentSnapshotCompat(this.document);
+    if (!source) return false;
+    const { flags, ...fields } = source;
+    const snapshot = foundry.utils.deepClone(fields);
+    if (flags && data.flags) snapshot.flags = foundry.utils.deepClone(foundry.utils.filterObject(flags, data.flags));
+    this._fxmLivePreviewSource = snapshot;
+    return true;
   }
 
   /**
@@ -343,10 +296,11 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
    * @returns {void}
    */
   _applyLivePreview(form) {
+    if (this.#submitting) return;
     const data = this._readLivePreviewSubmitData(form);
     if (!data) return;
 
-    this._ensureLivePreviewSource();
+    if (!this._ensureLivePreviewSource(data)) return;
     try {
       this.document.__fxmLivePreview = true;
       this.document.updateSource(data);
@@ -431,32 +385,38 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
 
   /** @inheritdoc */
   async _processSubmitData(event, form, submitData, options = {}) {
-    this._fxmLivePreviewCommitted = true;
-    try {
-      this._fxmLivePreviewAbort?.abort?.();
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    try {
-      this._fxmParticleActionAbort?.abort?.();
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    try {
-      this._fxmFilterActionAbort?.abort?.();
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
+    if (this.#submitting) return this.#submitting;
     this._cancelLivePreviewTimer();
     this._restoreLivePreviewSource({ refresh: false });
-    await super._processSubmitData(event, form, submitData, options);
-    this._refreshLivePreviewRegion({ soft: false, reason: "commit" });
+    const submit = async () => {
+      for (const draft of this.#paintDrafts.values()) draft.prepareSubmit(submitData, addDeletionKey);
+      const result = await super._processSubmitData(event, form, submitData, options);
+      for (const draft of this.#paintDrafts.values()) {
+        if (!draft.isSaved(this.document)) throw new Error(game.i18n.localize("FXMASTER.Filters.WindPaintSaveFailed"));
+      }
+      this._fxmLivePreviewCommitted = true;
+      this.#releasePaintDrafts();
+      this._refreshLivePreviewRegion({ soft: false, reason: "commit" });
+      return result;
+    };
+    this.#submitting = Promise.resolve().then(submit);
+    try {
+      return await this.#submitting;
+    } catch (error) {
+      this.#submitting = false;
+      if (this.rendered) this._applyLivePreview(form);
+      throw error;
+    } finally {
+      this.#submitting = false;
+    }
   }
 
   /** @inheritdoc */
   _onClose(options) {
+    this.#expandedEffects.clear();
     this._fxmDisableDetachedWindowFit();
     this._clearRegionFormListeners();
+    this.#releasePaintDrafts();
     try {
       this._notifyRegionParticleActionClose();
       this._notifyRegionFilterActionClose();
@@ -722,10 +682,7 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
       button.appendChild(span);
 
       const tooltipKey = String(action?.tooltip ?? "");
-      if (tooltipKey) {
-        button.dataset.tooltip = game.i18n?.localize?.(tooltipKey) ?? tooltipKey;
-        button.dataset.tooltipDirection = String(game?.settings?.get?.(packageId, "tooltipDirection") ?? "UP");
-      }
+      if (tooltipKey && game.settings.get(packageId, "enableTooltips")) button.dataset.tooltip = tooltipKey;
 
       wrapper.appendChild(button);
     }
@@ -855,7 +812,13 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
     );
     const scheduleRefresh = (event) => {
       const name = String(event?.target?.name ?? "");
-      if (!name.endsWith("_enabled") && !name.endsWith("_manualPlacement")) return;
+      if (
+        !name.endsWith("_enabled") &&
+        !name.endsWith("_manualPlacement") &&
+        name !== "system.water_flow" &&
+        name !== "system.water_followRegionPath"
+      )
+        return;
       if (refreshFrame != null) return;
       refreshFrame = requestAnimationFrame(() => {
         refreshFrame = null;
@@ -907,10 +870,7 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
       button.appendChild(span);
 
       const tooltipKey = String(action?.tooltip ?? "");
-      if (tooltipKey) {
-        button.dataset.tooltip = game.i18n?.localize?.(tooltipKey) ?? tooltipKey;
-        button.dataset.tooltipDirection = String(game?.settings?.get?.(packageId, "tooltipDirection") ?? "UP");
-      }
+      if (tooltipKey && game.settings.get(packageId, "enableTooltips")) button.dataset.tooltip = tooltipKey;
 
       wrapper.appendChild(button);
     }
@@ -944,11 +904,12 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
     const buttonWasPressed =
       button?.getAttribute?.("aria-pressed") === "true" || button?.classList?.contains?.("fxm-active");
 
-    if (action === "paint-wind-movement" || action === "erase-wind-movement") {
+    if (actionDef.livePreview || action === "paint-wind-movement" || action === "erase-wind-movement") {
       this._applyLivePreview(form);
       await new Promise((resolve) => requestAnimationFrame(resolve));
     }
 
+    if (!this.rendered || this.#submitting) return;
     const context = {
       app: this,
       scene: canvas?.scene ?? null,
@@ -1189,69 +1150,6 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
     }
   }
 
-  /** Add the registered effect icon without replacing the label or its form association. */
-  _decorateEffectHeader(row, effect, kind) {
-    const label = row.querySelector("label");
-    const source = String(effect?.icon ?? "").trim();
-    if (!label || !source || label.querySelector(".fxmaster-region-effect-icon")) return;
-
-    const doc = label.ownerDocument;
-    const title = doc.createElement("span");
-    title.className = kind === "particle" ? "fxmaster-particle-label" : "fxmaster-filter-label";
-    while (label.firstChild) title.appendChild(label.firstChild);
-
-    const icon = doc.createElement(kind === "particle" ? "img" : "i");
-    icon.className = `fxmaster-region-effect-icon ${
-      kind === "particle" ? "fxmaster-particle-icon" : "fxmaster-filter-icon"
-    }`;
-    icon.setAttribute("aria-hidden", "true");
-    if (kind === "particle") {
-      icon.src = source;
-      icon.alt = "";
-      icon.width = 50;
-      icon.height = 50;
-    } else {
-      for (const name of source.split(/\s+/).filter(Boolean)) icon.classList.add(name);
-    }
-    label.classList.add("fxmaster-region-effect-name", `fxmaster-${kind}-name`);
-    label.append(icon, title);
-  }
-
-  _groupByEnabled(fieldset) {
-    const rows = Array.from(fieldset.querySelectorAll(".form-group"));
-    let i = 0;
-
-    while (i < rows.length) {
-      const row = rows[i];
-      const enabledInput = row.querySelector('input[type="checkbox"][name$="_enabled"]');
-      if (enabledInput) {
-        row.classList.add("behavior-header");
-        const type = enabledInput.name.replace(/^system\./, "").slice(0, -"_enabled".length);
-        const kind = this.document?.type === `${packageId}.particleEffectsRegion` ? "particle" : "filter";
-        const definitions = kind === "particle" ? CONFIG.fxmaster?.particleEffects : CONFIG.fxmaster?.filterEffects;
-        this._decorateEffectHeader(row, definitions?.[type], kind);
-
-        const wrapper = fieldset.ownerDocument.createElement("div");
-        if (kind === "particle" && Object.hasOwn(CONFIG.fxmaster?.legacyParticleEffects ?? {}, type)) {
-          wrapper.hidden = true;
-        }
-        wrapper.classList.add("behavior-group");
-        fieldset.insertBefore(wrapper, row);
-        wrapper.appendChild(row);
-        i++;
-
-        while (i < rows.length && !rows[i].querySelector('input[type="checkbox"][name$="_enabled"]')) {
-          const setting = rows[i];
-          setting.classList.add("behavior-settings");
-          wrapper.appendChild(setting);
-          i++;
-        }
-      } else {
-        i++;
-      }
-    }
-  }
-
   _wireElevationGateVisibility(form) {
     const findGroupByName = (name) => {
       let el = form.querySelector(`.form-group [name="system.${name}"]`);
@@ -1453,7 +1351,7 @@ export class CommonRegionBehaviorConfig extends foundry.applications.sheets.Regi
         const hideOk = r.hideWhen ? evalCond(r.hideWhen, r.type) : false;
         const regionOk = !r.regionOnly || isRegionContext;
         const sceneOk = !r.sceneOnly || !isRegionContext;
-        const soundFxOk = isSoundFxParameterVisible(r.kind, r.type, r.paramName);
+        const soundFxOk = isSoundFxParameterVisible(r.kind, r.type, r.paramName, this.document.parent);
         const syncDirectionOk =
           r.paramName !== "synchronizedDirection" || (CONFIG.fxmaster?.synchronizedDirectionAvailable?.() ?? false);
         const visible = showOk && !hideOk && regionOk && sceneOk && soundFxOk && syncDirectionOk;

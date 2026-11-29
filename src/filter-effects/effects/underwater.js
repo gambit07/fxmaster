@@ -1,4 +1,5 @@
-import { FXMasterFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
+import { FXMasterProgramFilter } from "../effect-program.js";
+import { FXMasterSceneFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
 import fragment from "../shaders/underwater.frag";
 import { MAX_EDGES } from "../../constants.js";
 import { logger } from "../../logger.js";
@@ -17,7 +18,7 @@ const FALLBACK_TEXEL = 1 / 256;
  * - Analytic (rect/ellipse) and polygon fades (SDF/edge-based).
  * - Uses a repeating displacement map with animated offset for motion.
  */
-export class UnderwaterFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
+export class UnderwaterFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgramFilter) {
   /**
    * Construct an UnderwaterFilter, initialize map/region uniforms and defaults.
    * @param {object} [options={}] - Initial filter options.
@@ -166,22 +167,6 @@ export class UnderwaterFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
       onDone: () => {
         this._uwTick = null;
       },
-    });
-  }
-
-  /**
-   * Run the filter with FXMaster's lock and scene-rect area.
-   * @param {PIXI.FilterSystem} filterSystem - Filter system.
-   * @param {PIXI.RenderTexture} input - Input texture.
-   * @param {PIXI.RenderTexture} output - Output texture.
-   * @param {PIXI.CLEAR_MODES|boolean} clear - Clear flag.
-   * @param {object} currentState - Filter state.
-   * @returns {void}
-   */
-  apply(filterSystem, input, output, clear, currentState) {
-    return this.applyWithLock(filterSystem, input, output, clear, currentState, {
-      area: "sceneRect",
-      setDeviceToCss: false,
     });
   }
 

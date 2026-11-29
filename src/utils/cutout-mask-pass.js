@@ -1,3 +1,4 @@
+import { renderTexturePass } from "./render-texture-pass.js";
 import { logger } from "../logger.js";
 
 /** Compose matching screen-space masks without intermediate copy and erase draws. */
@@ -168,7 +169,7 @@ export class CutoutMaskPass {
       for (const texture of coverage) {
         if (texture.__fxmasterCoverageKind === "tiles") texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
       }
-      renderer.render(mesh, { renderTexture: target, clear: true, skipUpdateTransform: false });
+      renderTexturePass(renderer, mesh, { renderTexture: target, clear: true, skipUpdateTransform: false });
 
       if (inputStates) {
         this.results.set(target, {

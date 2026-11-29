@@ -5,15 +5,17 @@
 import { fxmCollectionValues } from "./foundry-public.js";
 
 /**
- * Return whether a value is a non-array plain object-like value.
+ * Return whether a value is a plain record, including records with a null prototype.
  *
  * @param {*} value - Value to test.
  * @returns {boolean}
  */
 export function isPlainObject(value) {
   const foundryImplementation = globalThis.foundry?.utils?.isPlainObject;
-  if (typeof foundryImplementation === "function" && foundryImplementation(value)) return true;
-  return !!value && typeof value === "object" && !Array.isArray(value);
+  if (typeof foundryImplementation === "function") return foundryImplementation(value);
+  if (value === null || typeof value !== "object") return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
 }
 
 /**
@@ -24,8 +26,7 @@ export function isPlainObject(value) {
  * @returns {boolean}
  */
 export function hasOwn(value, key) {
-  if (typeof Object.hasOwn === "function") return Object.hasOwn(value ?? {}, key);
-  return Object.prototype.hasOwnProperty.call(value ?? {}, key);
+  return Object.hasOwn(value ?? {}, key);
 }
 
 /**

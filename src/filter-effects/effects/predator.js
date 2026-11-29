@@ -1,4 +1,5 @@
-import { FXMasterFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
+import { FXMasterProgramFilter } from "../effect-program.js";
+import { FXMasterSceneFilterEffectMixin, preprocessShader } from "../mixins/filter.js";
 import fragment from "../shaders/predator.frag";
 import { MAX_EDGES } from "../../constants.js";
 import { clampRange, num } from "../../utils.js";
@@ -23,7 +24,7 @@ const INTERNAL_LINE_WIDTH_DEFAULT =
   INTERNAL_LINE_WIDTH_MIN + NORMALIZED_LINE_WIDTH_DEFAULT * (INTERNAL_LINE_WIDTH_MAX - INTERNAL_LINE_WIDTH_MIN);
 
 /** Applies an animated, world-locked thermal scan treatment. */
-export class PredatorFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
+export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgramFilter) {
   /**
    * Construct a PredatorFilter and initialize uniforms.
    * @param {object} [options={}] - Initial filter options.
@@ -395,22 +396,6 @@ export class PredatorFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
   destroy(options) {
     this._releaseTokenHeatMask();
     super.destroy(options);
-  }
-
-  /**
-   * Apply the filter to the active rendering area.
-   * @param {PIXI.FilterSystem} filterSystem - Filter system.
-   * @param {PIXI.RenderTexture} input - Input texture.
-   * @param {PIXI.RenderTexture} output - Output texture.
-   * @param {PIXI.CLEAR_MODES|boolean} clear - Clear flag.
-   * @param {object} currentState - Filter state.
-   * @returns {void}
-   */
-  apply(filterSystem, input, output, clear, currentState) {
-    return this.applyWithLock(filterSystem, input, output, clear, currentState, {
-      area: "sceneRect",
-      setDeviceToCss: false,
-    });
   }
 }
 

@@ -1,3 +1,4 @@
+import { tokenIsVisible, getTokenFootprint } from "../../utils/token-helpers.js";
 import { FXMasterParticleEffect, fxmDeltaSeconds, fxmForEachEmitterParticle, fxmGetParticleAge } from "../effect.js";
 import { DefaultRectangleSpawnMixin } from "../mixins/default-rectangle-spawn.js";
 import { logger } from "../../logger.js";
@@ -36,14 +37,6 @@ function bubbleTokenId(token) {
   return String(token?.document?.uuid ?? token?.document?.id ?? token?.id ?? token?.objectId ?? "");
 }
 
-function bubbleTokenVisible(token) {
-  if (!token || token.destroyed) return false;
-  if (token.document?.hidden) return false;
-  if (token.visible === false) return false;
-  if (token.alpha === 0) return false;
-  return true;
-}
-
 function bubbleTokenCenter(token) {
   const center = token?.center;
   const cx = Number(center?.x);
@@ -63,17 +56,6 @@ function bubbleTokenCenter(token) {
     x: x + (Number.isFinite(w) && w > 0 ? w : grid) * 0.5,
     y: y + (Number.isFinite(h) && h > 0 ? h : grid) * 0.5,
   };
-}
-
-function bubbleTokenFootprint(token) {
-  const grid = Number(globalThis.canvas?.dimensions?.size) || 100;
-  const docWidth = Number(token?.document?.width);
-  const docHeight = Number(token?.document?.height);
-  const w = Number(token?.w ?? token?.width ?? (Number.isFinite(docWidth) && docWidth > 0 ? docWidth * grid : grid));
-  const h = Number(
-    token?.h ?? token?.height ?? (Number.isFinite(docHeight) && docHeight > 0 ? docHeight * grid : grid),
-  );
-  return Math.max(grid * 0.35, Number.isFinite(w) && w > 0 ? w : grid, Number.isFinite(h) && h > 0 ? h : grid);
 }
 
 function bubbleDistanceToSegment(px, py, ax, ay, bx, by) {
@@ -343,7 +325,7 @@ export class BubblesParticleEffect extends DefaultRectangleSpawnMixin(FXMasterPa
         state.lastSampleMs = now;
       }
 
-      this._updateBubblePops(fxmDeltaSeconds(delta));
+      this._updateBubblePops(fxmDeltaSeconds(delta, emitter));
 
       const activeSegments = state.segments;
       fxmForEachEmitterParticle(emitter, (particle) => {
@@ -381,14 +363,14 @@ export class BubblesParticleEffect extends DefaultRectangleSpawnMixin(FXMasterPa
     const seen = new Set();
 
     for (const token of tokens) {
-      if (!bubbleTokenVisible(token)) continue;
+      if (!tokenIsVisible(token)) continue;
       const id = bubbleTokenId(token);
       if (!id) continue;
       const center = bubbleTokenCenter(token);
       if (!center) continue;
       seen.add(id);
 
-      const footprint = bubbleTokenFootprint(token);
+      const footprint = getTokenFootprint(token);
       const previous = state.positions.get(id);
       if (!previous) {
         state.positions.set(id, { x: center.x, y: center.y, footprint, seenAt: now });
@@ -462,14 +444,9 @@ export class BubblesParticleEffect extends DefaultRectangleSpawnMixin(FXMasterPa
 
     particle.alpha = 0;
     particle.visible = false;
-    const maxLife = Number(particle.maxLife ?? particle._maxLife ?? particle.lifeTime ?? particle._lifeTime);
+    const maxLife = particle.maxLife;
     const endLife = Number.isFinite(maxLife) && maxLife > 0 ? maxLife : 1;
-    if (typeof particle.age === "number") particle.age = endLife;
-    if (typeof particle._age === "number") particle._age = endLife;
-    if (typeof particle.life === "number") particle.life = endLife;
-    if (typeof particle._life === "number") particle._life = endLife;
-    if (typeof particle.currentLife === "number") particle.currentLife = endLife;
-    if (typeof particle._currentLife === "number") particle._currentLife = endLife;
+    particle.age = endLife;
   }
 
   _spawnBubblePop(x, y, radius, strength, color = 0xffffff) {

@@ -1,3 +1,13 @@
+import { FXMasterProgramFilter } from "../../../filter-effects/effect-program.js";
+import {
+  copyPoint,
+  resolveProceduralDimensions as resolveDimensions,
+  stageScale,
+  cssPointToWorld,
+  copyMatrixSnapshot,
+  cameraChangeDetails,
+  ProceduralSurfaceRuntime,
+} from "../../backgrounds/background-runtime.js";
 import { logger } from "../../../logger.js";
 import { geometricDirectionToCanvasVector } from "../../../utils/math.js";
 import { getCssViewportMetrics, rawStageMatrix } from "../../../utils/viewport.js";
@@ -464,6 +474,7 @@ class RainProceduralQuad extends PIXI.Container {
 
     renderer.batch.flush();
     renderer.state.set(state);
+    FXMasterProgramFilter.selectProgram(shader, renderer);
     renderer.shader.bind(shader);
     renderer.geometry.bind(geometry, shader);
     renderer.geometry.draw(PIXI.DRAW_MODES.TRIANGLES);
@@ -495,7 +506,7 @@ function rainProgramForMode(topDown = false) {
   if (!program) {
     const fragmentShader = topDown ? RAIN_FRAGMENT_SHADER_TOP_DOWN : RAIN_FRAGMENT_SHADER_SIDE_VIEW;
     const name = topDown ? "fxmaster-rain-top-down" : "fxmaster-rain-side-view";
-    program = PIXI.Program.from(VERTEX_SHADER, fragmentShader, name);
+    program = FXMasterProgramFilter.registerProgram(PIXI.Program.from(VERTEX_SHADER, fragmentShader, name));
     RAIN_PROGRAM_CACHE.set(key, program);
   }
   return program;
@@ -565,30 +576,10 @@ function resolveTintColor(options, owner = null) {
   return parseHexColor(value);
 }
 
-function resolveDimensions(source) {
-  const dimensions = source?.dimensions ?? source ?? globalThis.canvas?.dimensions ?? {};
-  const rect = dimensions.sceneRect ?? dimensions.rect ?? {};
-  const x = Number(rect.x ?? dimensions.sceneX ?? 0) || 0;
-  const y = Number(rect.y ?? dimensions.sceneY ?? 0) || 0;
-  const width = Math.max(1, Number(rect.width ?? rect.w ?? dimensions.sceneWidth ?? dimensions.width ?? 1) || 1);
-  const height = Math.max(1, Number(rect.height ?? rect.h ?? dimensions.sceneHeight ?? dimensions.height ?? 1) || 1);
-  const gridSize = Math.max(1, Number(dimensions.size ?? globalThis.canvas?.dimensions?.size ?? 100) || 100);
-  return { x, y, width, height, gridSize, source: dimensions };
-}
-
+/** Resolve motion milliseconds from the active ticker or an explicit manual step. */
 function resolveDeltaMS(delta, ticker) {
-  const candidates = [delta?.deltaMS, ticker?.deltaMS, delta?.elapsedMS];
-  for (const candidate of candidates) {
-    const value = Number(candidate);
-    if (Number.isFinite(value) && value >= 0) return Math.min(value, RAIN_MOTION_MAX_STEP_MS);
-  }
-
-  const raw = Number(delta);
-  if (Number.isFinite(raw) && raw >= 0) {
-    if (raw < 5) return Math.min(raw * (1000 / 60), RAIN_MOTION_MAX_STEP_MS);
-    return Math.min(raw, RAIN_MOTION_MAX_STEP_MS);
-  }
-  return 1000 / 60;
+  const milliseconds = ticker ? ticker.deltaMS : delta;
+  return Number.isFinite(milliseconds) && milliseconds >= 0 ? Math.min(milliseconds, RAIN_MOTION_MAX_STEP_MS) : 0;
 }
 
 function monotonicNow(ticker = null) {
@@ -638,76 +629,6 @@ function advanceMotionState(state, now) {
   return Number(state.distance) || 0;
 }
 
-function finiteOr(value, fallback = 0) {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : fallback;
-}
-
-function stageScale(matrix = null) {
-  try {
-    const m = matrix ?? rawStageMatrix(globalThis.canvas?.stage);
-    return Math.max(0.0001, Math.hypot(finiteOr(m?.a, 1), finiteOr(m?.b, 0)));
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-    return 1;
-  }
-}
-
-function cssPointToWorld(x, y, matrix = null) {
-  try {
-    const source = matrix ?? rawStageMatrix(globalThis.canvas?.stage);
-    const inverse = source?.clone
-      ? source.clone()
-      : new PIXI.Matrix(
-          source?.a ?? 1,
-          source?.b ?? 0,
-          source?.c ?? 0,
-          source?.d ?? 1,
-          source?.tx ?? 0,
-          source?.ty ?? 0,
-        );
-    inverse.invert();
-    return {
-      x: inverse.a * x + inverse.c * y + inverse.tx,
-      y: inverse.b * x + inverse.d * y + inverse.ty,
-    };
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-    return { x, y };
-  }
-}
-
-function copyPoint(point, fallback = { x: 0, y: 0 }) {
-  return {
-    x: finiteOr(point?.x, finiteOr(fallback?.x, 0)),
-    y: finiteOr(point?.y, finiteOr(fallback?.y, 0)),
-  };
-}
-
-function copyMatrixSnapshot(matrix) {
-  return {
-    a: finiteOr(matrix?.a, 1),
-    b: finiteOr(matrix?.b, 0),
-    c: finiteOr(matrix?.c, 0),
-    d: finiteOr(matrix?.d, 1),
-    tx: finiteOr(matrix?.tx, 0),
-    ty: finiteOr(matrix?.ty, 0),
-  };
-}
-
-function cameraChangeDetails(current, previous, cssW, cssH) {
-  if (!current || !previous) return { pan: 0, zoom: 0, zoomPixels: 0, total: 0 };
-  const pan = Math.hypot(current.tx - previous.tx, current.ty - previous.ty);
-  const zoom = Math.max(
-    Math.abs(current.a - previous.a),
-    Math.abs(current.b - previous.b),
-    Math.abs(current.c - previous.c),
-    Math.abs(current.d - previous.d),
-  );
-  const zoomPixels = zoom * Math.max(cssW, cssH) * 0.35;
-  return { pan, zoom, zoomPixels, total: pan + zoomPixels };
-}
-
 function topDownFieldSeed(owner, context, serial = 0) {
   return stableSeed(`${resolveMotionKey(owner, context)}:top-down-field:${Math.max(0, Number(serial) || 0)}`);
 }
@@ -715,11 +636,12 @@ function topDownFieldSeed(owner, context, serial = 0) {
 /**
  * Single-surface procedural rain renderer.
  */
-export class RainProceduralSurface {
+export class RainProceduralSurface extends ProceduralSurfaceRuntime {
   /**
    * @param {{owner?:PIXI.Container|null, options?:object, dimensions?:object, renderer?:object, ticker?:object}} [config]
    */
   constructor({ owner = null, options = {}, dimensions = null, renderer = null, ticker = null } = {}) {
+    super();
     this.owner = owner ?? null;
     this.options = options ?? {};
     this.context = this.options?.__fxmParticleContext ?? owner?.__fxmParticleContext ?? null;
@@ -1028,14 +950,6 @@ export class RainProceduralSurface {
     if (this._topDownBlend >= 1) this._topDownTransitionActive = false;
   }
 
-  _queueTopDownRecenter(target, now, settleMs) {
-    this._topDownPendingFocusGrid = copyPoint(target.anchorGrid, this._topDownPendingFocusGrid);
-    this._topDownRecenterAfter = Math.max(
-      Number(this._topDownRecenterAfter) || 0,
-      now + Math.max(0, Number(settleMs) || 0),
-    );
-  }
-
   _resolveTopDownDeadzoneGrid(target, now = null, zoomActive = false) {
     const gridSize = Math.max(1, Number(this.bounds?.gridSize) || 100);
     let radiusGrid = clamp(Number(this._baseDeadzoneGrid) || 0.75, 0.25, 10.5, 0.75);
@@ -1172,25 +1086,6 @@ export class RainProceduralSurface {
     this._cameraChangePending = false;
   }
 
-  _registerCanvasPanHook() {
-    if (this._hasScopedContext() || this._canvasPanHookId !== undefined || !globalThis.Hooks?.on) return;
-    this._canvasPanHookId = Hooks.on("canvasPan", () => {
-      this._cameraChangePending = true;
-    });
-  }
-
-  _unregisterCanvasPanHook() {
-    if (this._canvasPanHookId !== undefined) {
-      try {
-        Hooks.off("canvasPan", this._canvasPanHookId);
-      } catch (err) {
-        logger.debug("FXMaster:", err);
-      }
-    }
-    this._canvasPanHookId = undefined;
-    this._cameraChangePending = false;
-  }
-
   /** Begin shader animation. */
   start() {
     if (this.destroyed) return;
@@ -1208,21 +1103,6 @@ export class RainProceduralSurface {
       }
     }
     this.update(0);
-  }
-
-  /** Stop shader animation and hide the quad. */
-  stop() {
-    if (this.destroyed) return;
-    if (this.running) {
-      try {
-        this.ticker?.remove?.(this._tick);
-      } catch (err) {
-        logger.debug("FXMaster:", err);
-      }
-    }
-    this.running = false;
-    this._unregisterCanvasPanHook();
-    if (this.displayObject) this.displayObject.renderable = false;
   }
 
   /** @param {number|object} [delta] */
@@ -1248,25 +1128,7 @@ export class RainProceduralSurface {
 
   destroy() {
     if (this.destroyed) return;
-    this.stop();
-    this.destroyed = true;
-
-    try {
-      this.displayObject?.parent?.removeChild?.(this.displayObject);
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    try {
-      this.displayObject?.destroy?.({ children: true });
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-
-    this.shader = null;
-    this._uniforms = null;
-    this.displayObject = null;
-    this.owner = null;
-    this.ticker = null;
+    super.destroy();
     this._motionState = null;
   }
 }

@@ -1,3 +1,8 @@
+import {
+  getRenderedOcclusionElevation,
+  isSupportedNativeMesh,
+  getRenderedHoverFadeState,
+} from "./native-render-state.js";
 /**
  * Cross-version scene integration helpers.
  */
@@ -241,21 +246,9 @@ export function fxmLinkedPlaceableFromDisplayObject(value) {
   return null;
 }
 
-/**
- * Resolve hover-fade state from candidate surfaces.
- * @param {...*} candidates
- * @returns {object|null}
- */
+/** Compatibility export for consumers of the former hover-state helper name. */
 export function fxmGetPublicHoverFadeState(...candidates) {
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "object") continue;
-    const direct = candidate.hoverFadeState ?? candidate._hoverFadeState ?? null;
-    if (direct && typeof direct === "object") return direct;
-    const mesh = candidate.mesh ?? null;
-    const meshState = mesh?.hoverFadeState ?? mesh?._hoverFadeState ?? null;
-    if (meshState && typeof meshState === "object") return meshState;
-  }
-  return null;
+  return getRenderedHoverFadeState(...candidates);
 }
 
 /**
@@ -286,38 +279,14 @@ export function fxmIsCanvasLevelTexture(object) {
  * @returns {{ texture: object, elevation: number }|null}
  */
 export function fxmGetCanvasLevelTextureSurfaceOcclusion(object) {
-  if (!fxmIsCanvasLevelTexture(object)) return null;
-
-  const canvas = fxmCanvas();
-  const mask = canvas?.masks?.occlusion ?? null;
-  const texture = mask?.renderTexture ?? null;
-  if (!texture || typeof mask?.mapElevation !== "function") return null;
-  if (!(Number(mask?.occludedSurfaces?.size ?? 0) > 0)) return null;
-
-  const surfaceMode = Number(globalThis.CONST?.OCCLUSION_MODES?.SURFACE);
-  const occlusionMode = Number(object?.occlusionMode ?? 0);
-  const surfaceState = Number(object?._occlusionState?.surface ?? 0);
-  if (Number.isFinite(surfaceMode)) {
-    if (!(occlusionMode & surfaceMode)) return null;
-  } else if (!(surfaceState > 0)) return null;
-
-  const elevation = Number(object?.elevation);
-  if (!Number.isFinite(elevation)) return null;
-
-  const objectName = String(object?.name ?? "");
-  const sameElevation =
-    typeof object?._occludedBySameElevationSurfaces === "boolean"
-      ? object._occludedBySameElevationSurfaces
-      : !objectName.endsWith(".foreground");
-  const effectiveElevation = sameElevation
-    ? elevation
-    : typeof Math.nextDown === "function"
-    ? Math.nextDown(elevation)
-    : elevation - 1e-4;
-  const mappedElevation = Number(mask.mapElevation(effectiveElevation));
-  if (!Number.isFinite(mappedElevation)) return null;
-
-  return { texture, elevation: mappedElevation };
+  if (!isSupportedNativeMesh(object) || !fxmIsCanvasLevelTexture(object)) return null;
+  const mask = fxmCanvas()?.masks?.occlusion;
+  const texture = mask?.renderTexture;
+  if (!texture || !(mask?.occludedSurfaces?.size > 0)) return null;
+  const surfaceMode = globalThis.CONST?.OCCLUSION_MODES?.SURFACE;
+  if (!surfaceMode || !(object.occlusionMode & surfaceMode)) return null;
+  const elevation = getRenderedOcclusionElevation(object);
+  return elevation === null ? null : { texture, elevation };
 }
 
 /**
@@ -327,24 +296,20 @@ export function fxmGetCanvasLevelTextureSurfaceOcclusion(object) {
  */
 export function fxmGetPlaceableTargetAlphaCompat(placeable) {
   if (!placeable || typeof placeable !== "object") return null;
-  if (typeof placeable._getTargetAlpha !== "function") return null;
-  try {
-    const alpha = Number(placeable._getTargetAlpha());
-    return Number.isFinite(alpha) ? alpha : null;
-  } catch (_err) {
-    return null;
-  }
+  const alpha = placeable.mesh?.unoccludedAlpha ?? placeable.alpha ?? placeable.document?.alpha;
+  return typeof alpha === "number" && Number.isFinite(alpha) ? alpha : null;
 }
 
 /**
  * Update a display transform, optionally leaving child graphics to their normal render pass.
  * @param {PIXI.DisplayObject|null|undefined} object
- * @param {{ skipChildren?: boolean }} [options]
+ * @param {{ skipChildren?: boolean, updateParents?: boolean }} [options]
  * @returns {boolean}
  */
-export function fxmUpdateDisplayObjectWorldTransform(object, { skipChildren = false } = {}) {
+export function fxmUpdateDisplayObjectWorldTransform(object, { skipChildren = false, updateParents = false } = {}) {
   if (!object || typeof object !== "object") return false;
   try {
+    if (updateParents) object._recursivePostUpdateTransform?.();
     const update =
       skipChildren && typeof object.displayObjectUpdateTransform === "function"
         ? object.displayObjectUpdateTransform
@@ -398,23 +363,15 @@ export function fxmReadDocumentSnapshotCompat(document) {
     return out;
   };
 
-  if (document._source && typeof document._source === "object") return remember(document._source);
+  const source = document._source;
+  if (source && typeof source === "object") return remember(source);
 
   if (typeof document.toObject === "function") {
     try {
       return remember(document.toObject(true));
-    } catch (_err) {}
-    try {
-      return remember(document.toObject());
-    } catch (_err) {}
-    try {
-      return remember(document.toObject(false));
-    } catch (_err) {}
-  }
-  if (typeof document.toJSON === "function") {
-    try {
-      return remember(document.toJSON());
-    } catch (_err) {}
+    } catch (_err) {
+      return remember(null);
+    }
   }
   const proto = Object.getPrototypeOf(document);
   return proto === Object.prototype || proto === null ? remember(document) : remember(null);
@@ -465,13 +422,7 @@ function elevationWindow(elevation, bottom, top) {
 
 /** @param {*} level @returns {{min:number,max:number}|null} */
 export function fxmGetLevelElevationWindow(level) {
-  if (!level) return null;
-  const ownBottom = Object.prototype.hasOwnProperty.call(level, "bottom") ? level.bottom : undefined;
-  const ownTop = Object.prototype.hasOwnProperty.call(level, "top") ? level.top : undefined;
-  return (
-    elevationWindow(level.elevation, ownBottom, ownTop) ??
-    elevationWindow(fxmReadDocumentSnapshotValue(level, "elevation"))
-  );
+  return elevationWindow(level?.elevation);
 }
 
 /** @param {*} level @returns {number} */
@@ -638,6 +589,34 @@ export function fxmCreateSourcePathContext() {
 }
 
 /**
+ * Read every current cache ID before borrowing an unchanged private snapshot.
+ * @param {Array<*>} values
+ * @param {Array<*>|null|undefined} previous
+ * @returns {Array<*>}
+ */
+function readComparableSourceCacheIds(values, previous) {
+  let copy = null;
+  let index = 0;
+  for (const value of values) {
+    if (
+      copy === null &&
+      previous &&
+      index < previous.length &&
+      value === previous[index] &&
+      (value !== 0 || Object.is(value, previous[index]))
+    ) {
+      index++;
+      continue;
+    }
+    if (copy === null) copy = previous ? previous.slice(0, index) : [];
+    copy[index++] = value;
+  }
+  if (copy !== null) return copy;
+  if (previous) return index === previous.length ? previous : previous.slice(0, index);
+  return [];
+}
+
+/**
  * Reuse normalized paths only while every direct source input remains unchanged; linked objects are checked independently so changed descendants are revisited.
  * @param {object|Function} value
  * @param {object} context
@@ -675,9 +654,11 @@ function readComparableSourceSnapshot(value, context) {
   const candidate18 = documentTexture?.src;
   const candidate19 = document?.src;
   const candidate20 = document?.img;
-  const cacheIds = Array.isArray(textureCacheIds) ? Array.from(textureCacheIds) : null;
+  const cacheIds = Array.isArray(textureCacheIds)
+    ? readComparableSourceCacheIds(textureCacheIds, snapshot?.cacheIds)
+    : null;
   let sameIds = (snapshot?.cacheIds?.length ?? 0) === (cacheIds?.length ?? 0);
-  if (sameIds && cacheIds) {
+  if (sameIds && cacheIds && cacheIds !== snapshot?.cacheIds) {
     for (let i = 0; i < cacheIds.length; i++) {
       if (cacheIds[i] !== snapshot?.cacheIds?.[i]) {
         sameIds = false;
@@ -1202,14 +1183,19 @@ export function fxmClearLevelTexturePlanCache() {
   _levelTexturePlanCache.clear();
 }
 
-/** @param {*} level @param {{foregroundOnly?:boolean,scene?:*}} [options] @returns {Set<string>} */
+/**
+ * Collect image paths, including authored artwork on Levels outside the visible plan.
+ * @param {*} level
+ * @param {{foregroundOnly?:boolean,scene?:*,plan?:object|null}} [options]
+ * @returns {Set<string>}
+ */
 export function fxmGetLevelConfiguredImagePaths(
   level,
-  { foregroundOnly = false, scene = fxmCanvas()?.scene ?? null } = {},
+  { foregroundOnly = false, scene = fxmCanvas()?.scene ?? null, plan = null } = {},
 ) {
   const paths = new Set();
   const levelId = fxmDocumentId(level);
-  const plan = fxmGetLevelTexturePlan(scene ?? level?.parent ?? fxmCanvas()?.scene ?? null);
+  plan ??= fxmGetLevelTexturePlan(scene ?? level?.parent ?? fxmCanvas()?.scene ?? null);
   for (const entry of plan.byLevelId.get(levelId) ?? []) {
     if (foregroundOnly && !entry.isForeground) continue;
     for (const pathValue of entry.paths ?? []) paths.add(pathValue);
@@ -1375,35 +1361,15 @@ function normalizeStringArray(value) {
 
 /** @param {*} behavior @param {{snapshot?:boolean}} [options] @returns {object} */
 export function fxmGetRegionBehaviorSystem(behavior, { snapshot = true } = {}) {
-  if (!behavior) return {};
-  const system = behavior.system ?? behavior.typeData ?? null;
-  if (system && typeof system === "object") {
-    if (!snapshot) return system;
-    if (typeof system.toObject === "function") {
-      try {
-        const value = system.toObject(false);
-        return value && typeof value === "object" ? value : system;
-      } catch (_err) {
-        try {
-          const value = system.toObject();
-          return value && typeof value === "object" ? value : system;
-        } catch (_err2) {
-          return system;
-        }
-      }
-    }
-    return system;
+  const system = behavior?.system;
+  if (!system || typeof system !== "object") return {};
+  if (!snapshot || typeof system.toObject !== "function") return system;
+  try {
+    const value = system.toObject(false);
+    return value && typeof value === "object" ? value : {};
+  } catch (_err) {
+    return {};
   }
-  if (typeof behavior.toObject === "function") {
-    try {
-      const value = behavior.toObject() ?? {};
-      if (value.system && typeof value.system === "object") return value.system;
-      return value && typeof value === "object" ? value : {};
-    } catch (_err) {
-      return {};
-    }
-  }
-  return {};
 }
 
 /** @param {*} behavior @param {string} flagName @param {string|string[]} systemNames @param {*} [fallback] @returns {*} */
@@ -1508,19 +1474,25 @@ export function fxmRegionBehaviorRuntimeSignature(behavior) {
   ].join("~");
 }
 
-function buildRegionEffectDefinitionsFromSystem(behavior, kind) {
-  const system = fxmGetRegionBehaviorSystem(behavior);
+/** Read region effects. The layer manager can also retain the order of saved effects with an inactive provider. */
+export function fxmGetRegionBehaviorEffectDefinitions(behavior, kind, { includeUnavailable = false } = {}) {
+  const flagName = kind === "filter" ? "filters" : "particleEffects";
+  const persisted = behavior?.getFlag?.(packageId, flagName);
+  const expectedType = kind === "filter" ? `${packageId}.filterEffectsRegion` : `${packageId}.particleEffectsRegion`;
+  const matchesSystem = !behavior?.type || behavior.type === expectedType;
+  if (!matchesSystem && !persisted) return {};
+  const system = matchesSystem ? fxmGetRegionBehaviorSystem(behavior) : {};
   const db =
     kind === "filter"
       ? globalThis.CONFIG?.fxmaster?.filterEffects
       : { ...globalThis.CONFIG?.fxmaster?.legacyParticleEffects, ...globalThis.CONFIG?.fxmaster?.particleEffects };
-  if (!db || !system || typeof system !== "object") return null;
+  if (!db) return {};
   const out = {};
   const regionOnly = kind === "filter" ? { fadePercent: { type: "range" } } : {};
   const preview = behavior?.__fxmLivePreview === true;
 
-  for (const [type, cls] of Object.entries(db)) {
-    if (!system?.[`${type}_enabled`]) continue;
+  for (const [type, cls] of Object.entries(matchesSystem ? db : {})) {
+    if (!system[`${type}_enabled`]) continue;
     const options = {};
     const paramEntries = [
       ...Object.entries(cls?.parameters ?? {}).filter(([, cfg]) => !cfg?.sceneOnly && cfg?.type !== "filter-actions"),
@@ -1543,28 +1515,23 @@ function buildRegionEffectDefinitionsFromSystem(behavior, kind) {
     for (const [key, value] of Object.entries(options)) if (value === undefined || value === null) delete options[key];
     out[type] = kind === "filter" ? { type, options } : { options };
   }
-  if (Object.keys(out).length) return out;
-  return preview ? {} : null;
-}
-
-/** @param {*} behavior @param {"particle"|"filter"} kind @returns {object} */
-export function fxmGetRegionBehaviorEffectDefinitions(behavior, kind) {
-  const fromSystem = buildRegionEffectDefinitionsFromSystem(behavior, kind);
-  const flagName = kind === "filter" ? "filters" : "particleEffects";
-  const persisted = behavior?.getFlag?.(packageId, flagName) ?? {};
-
-  if (fromSystem) {
-    if (kind === "particle") {
-      for (const [type, definition] of Object.entries(fromSystem)) {
-        const state = persisted?.[type]?.state;
-        if (!state || typeof state !== "object") continue;
-        definition.state = foundry.utils.deepClone(state);
-      }
+  if (!persisted) return out;
+  const hasEnabledControls = Object.keys(out).length > 0;
+  for (const [id, definition] of Object.entries(persisted)) {
+    const type = kind === "filter" ? definition?.type ?? id : id;
+    if (!Object.hasOwn(db, type)) {
+      if (includeUnavailable && !preview && definition?.options) out[id] = definition;
+      continue;
     }
-    return fromSystem;
+    if (Object.hasOwn(out, id)) {
+      if (kind === "particle" && definition?.state && typeof definition.state === "object") {
+        out[id].state = foundry.utils.deepClone(definition.state);
+      }
+    } else if (!preview && (!hasEnabledControls || !Object.hasOwn(system, `${id}_enabled`))) {
+      out[id] = definition;
+    }
   }
-
-  return persisted;
+  return out;
 }
 
 /** Backwards-compatible unprefixed helpers for runtime imports. */
@@ -1574,34 +1541,9 @@ export const getRegionParticleEffectDefinitions = (behavior) =>
   fxmGetRegionBehaviorEffectDefinitions(behavior, "particle");
 export const getRegionFilterEffectDefinitions = (behavior) => fxmGetRegionBehaviorEffectDefinitions(behavior, "filter");
 
-/** Public-field configured image candidates used for fallback placement detection. */
-export function fxmGetLevelImageCandidates(level, { foregroundOnly = false } = {}) {
-  if (!level) return [];
-  const base = [
-    fxmGetLevelTextures(level),
-    level?.texture,
-    level?.bounds,
-    level?.rect,
-    level?.rectangle,
-    level?.dimensions,
-  ];
-  if (foregroundOnly) {
-    base.push(
-      fxmGetLevelForeground(level),
-      fxmGetLevelForeground(level)?.textures,
-      fxmGetLevelForeground(level)?.texture,
-    );
-  } else {
-    base.push(
-      fxmGetLevelBackground(level),
-      fxmGetLevelForeground(level),
-      fxmGetLevelBackground(level)?.textures,
-      fxmGetLevelForeground(level)?.textures,
-      fxmGetLevelBackground(level)?.texture,
-      fxmGetLevelForeground(level)?.texture,
-    );
-  }
-  return base.filter((candidate) => candidate !== undefined && candidate !== null);
+/** Return the shared placement configuration for Level artwork. */
+export function fxmGetLevelImageCandidates(level) {
+  return level?.textures ? [level.textures] : [];
 }
 
 /** Backwards-compatible alias for configured public Level image paths. */

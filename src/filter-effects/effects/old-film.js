@@ -1,4 +1,5 @@
-import { FXMasterFilterEffectMixin, preprocessShader, normalize } from "../mixins/filter.js";
+import { FXMasterProgramFilter } from "../effect-program.js";
+import { FXMasterSceneFilterEffectMixin, preprocessShader, normalize } from "../mixins/filter.js";
 import fragment from "../shaders/old-film.frag";
 import { MAX_EDGES } from "../../constants.js";
 import { clamp01, clampNonNeg } from "../../utils.js";
@@ -12,7 +13,7 @@ import { logger } from "../../logger.js";
  * - Analytic (rect/ellipse) fades and polygon fades (SDF/edge-based).
  * - Time-based animation for noise.
  */
-export class OldFilmFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
+export class OldFilmFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgramFilter) {
   /**
    * Construct an OldFilmFilter and initialize uniforms.
    * @param {object} [options={}] - Initial filter options.
@@ -191,21 +192,5 @@ export class OldFilmFilter extends FXMasterFilterEffectMixin(PIXI.Filter) {
    */
   stop({ durationMs = 3000, skipFading } = {}) {
     return this.stopWithUniformFade({ uniformKey: "strength", durationMs, skipFading });
-  }
-
-  /**
-   * Run the filter with FXMaster's lock and scene-rect area.
-   * @param {PIXI.FilterSystem} filterSystem - Filter system.
-   * @param {PIXI.RenderTexture} input - Input texture.
-   * @param {PIXI.RenderTexture} output - Output texture.
-   * @param {PIXI.CLEAR_MODES|boolean} clear - Clear flag.
-   * @param {object} currentState - Filter state.
-   * @returns {void}
-   */
-  apply(filterSystem, input, output, clear, currentState) {
-    return this.applyWithLock(filterSystem, input, output, clear, currentState, {
-      area: "sceneRect",
-      setDeviceToCss: false,
-    });
   }
 }

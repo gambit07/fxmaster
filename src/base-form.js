@@ -1,7 +1,10 @@
+import { getFxmasterTooltipDirection, setTooltipDirection } from "./common/tooltips.js";
+import { DetachedWindowFitMixin } from "./common/detached-window-fit.js";
 import { getDialogColors } from "./utils.js";
 import { ALL_LEVELS_SELECTION, packageId } from "./constants.js";
 import { logger } from "./logger.js";
 import { wireRangeInputBehavior } from "./common/range-input.js";
+import { storedRangeInputValue } from "./common/effect-parameter-normalization.js";
 import { updateCompassDirectionOutput, wireCompassDirectionOutputs } from "./common/compass-direction.js";
 import {
   formatRangeOutputValue,
@@ -26,7 +29,7 @@ import {
 
 const Base = foundry.applications.api.HandlebarsApplicationMixin(foundry.applications.api.ApplicationV2);
 
-export class FXMasterBaseFormV2 extends Base {
+export class FXMasterBaseFormV2 extends DetachedWindowFitMixin(Base, true) {
   static DEFAULT_OPTIONS = {
     actions: {
       toggleFilter: FXMasterBaseFormV2.toggleFilter,
@@ -43,7 +46,7 @@ export class FXMasterBaseFormV2 extends Base {
    * @returns {object}
    */
   setPosition(position = {}) {
-    const getElement = () => this.element?.[0] ?? this.element ?? null;
+    const getElement = () => this.element ?? null;
     const isDetached = () => {
       const element = getElement();
       return !element || element.isConnected === false;
@@ -105,7 +108,7 @@ export class FXMasterBaseFormV2 extends Base {
       return;
     }
 
-    const element = this.element?.[0] ?? this.element;
+    const element = this.element;
     if (!element?.classList?.contains("fxmaster-window-moving")) element?.classList?.add("fxmaster-window-moving");
     const win = this._fxmHostWindow();
     this._fxmPositionSaveTimer = {
@@ -124,7 +127,7 @@ export class FXMasterBaseFormV2 extends Base {
   /** Save the latest settled position and serialize writes to preserve their order. */
   async _fxmFlushPositionFlag() {
     this._fxmClearPositionSaveTimer();
-    const element = this.element?.[0] ?? this.element;
+    const element = this.element;
     element?.classList?.remove("fxmaster-window-moving");
     if (this._fxmPositionSaveActive || !this._fxmPendingPosition) return;
 
@@ -729,6 +732,24 @@ export class FXMasterBaseFormV2 extends Base {
     element.classList.toggle("open");
   }
 
+  /** Save the controls present in this manager, retaining preferences for unavailable effects and options. */
+  async _savePassiveEffectOptions(setting, registry) {
+    const saved = game.settings.get(packageId, setting) ?? {};
+    const updates = {};
+    const rows =
+      this.element?.querySelectorAll(".fxmaster-filters-row[data-type], .fxmaster-particles-row[data-type]") ?? [];
+    for (const row of rows) {
+      const type = row.dataset.type;
+      const panel = row.nextElementSibling;
+      if (!panel || !Object.hasOwn(registry, type)) continue;
+      const values = FXMasterBaseFormV2.gatherFilterOptions(registry[type], panel);
+      if (!Object.keys(values).length) continue;
+      updates[type] = { ...saved[type], ...values };
+      delete updates[type].levels;
+    }
+    if (Object.keys(updates).length) await game.settings.set(packageId, setting, { ...saved, ...updates });
+  }
+
   static gatherFilterOptions(filterDB, form) {
     const label = filterDB.label;
     const options = {};
@@ -966,7 +987,7 @@ export class FXMasterBaseFormV2 extends Base {
       }
 
       if (input.type === "number" || param.type === "range") {
-        options[key] = parseFloat(input.value);
+        options[key] = storedRangeInputValue(param, input, parseFloat(input.value));
         continue;
       }
 
@@ -1086,15 +1107,11 @@ export class FXMasterBaseFormV2 extends Base {
    */
   applyTooltipDirection(root = this.element) {
     if (!root) return;
-
-    const configuredDirection = String(game?.settings?.get?.(packageId, "tooltipDirection") ?? "UP")
-      .trim()
-      .toUpperCase();
-    const direction = ["UP", "DOWN", "LEFT", "RIGHT"].includes(configuredDirection) ? configuredDirection : "UP";
-
-    for (const element of root.querySelectorAll?.("[data-tooltip]") ?? []) {
-      element.dataset.tooltipDirection = direction;
+    const content = root.querySelector(".window-content") ?? root;
+    for (const element of content.querySelectorAll("[data-tooltip-direction]")) {
+      delete element.dataset.tooltipDirection;
     }
+    setTooltipDirection(content);
   }
 
   /**
@@ -1113,13 +1130,11 @@ export class FXMasterBaseFormV2 extends Base {
     const enabled = CONFIG.fxmaster?.synchronizedDirectionOptionEnabled?.(options) ?? false;
     const source = CONFIG.fxmaster?.getSynchronizedDirectionSourceLabel?.("", context) ?? "";
     const locked = enabled && !!source;
-    const tooltip = locked
-      ? game.i18n.format("FXMASTER.ParamTooltips.SynchronizedDirectionControlledBy", { source })
-      : "";
-    const direction = String(game?.settings?.get?.(packageId, "tooltipDirection") ?? "UP")
-      .trim()
-      .toUpperCase();
-    const tooltipDirection = ["UP", "DOWN", "LEFT", "RIGHT"].includes(direction) ? direction : "UP";
+    const tooltip =
+      locked && game.settings.get(packageId, "enableTooltips")
+        ? game.i18n.format("FXMASTER.ParamTooltips.SynchronizedDirectionControlledBy", { source })
+        : "";
+    const direction = getFxmasterTooltipDirection();
 
     const parameters = effectDef.parameters ?? {};
     const directionParameters = Object.keys(parameters).filter((name) =>
@@ -1148,9 +1163,11 @@ export class FXMasterBaseFormV2 extends Base {
         if (locked) {
           control.disabled = true;
           control.setAttribute("aria-disabled", "true");
-          control.dataset.tooltip = tooltip;
-          control.dataset.tooltipDirection = tooltipDirection;
-          control.dataset.fxmSyncDirectionTooltip = "true";
+          if (tooltip) {
+            control.dataset.tooltip = tooltip;
+            setTooltipDirection(control, direction);
+            control.dataset.fxmSyncDirectionTooltip = "true";
+          }
 
           if (!syncedHidden) {
             syncedHidden = document.createElement("input");
@@ -1175,17 +1192,6 @@ export class FXMasterBaseFormV2 extends Base {
   }
 
   /**
-   * Return whether the application is hosted in a Foundry V14 detached window.
-   *
-   * @returns {boolean}
-   */
-  _fxmIsDetachedHost() {
-    const element = this.element?.[0] ?? this.element ?? null;
-    const doc = element?.ownerDocument ?? null;
-    return !!this.window?.windowId || !!doc?.body?.classList?.contains?.("detached");
-  }
-
-  /**
    * Return whether window position persistence should be skipped.
    *
    * @returns {boolean}
@@ -1194,87 +1200,6 @@ export class FXMasterBaseFormV2 extends Base {
     return (
       this._fxmSuspendPositionPersistence === true || this._fxmIsDetachedHost() || this._fxmDetachedHostActive === true
     );
-  }
-
-  /**
-   * Return the browser window which owns the rendered application element.
-   *
-   * @returns {Window}
-   */
-  _fxmHostWindow() {
-    const element = this.element?.[0] ?? this.element ?? null;
-    return element?.ownerDocument?.defaultView ?? globalThis.window;
-  }
-
-  /**
-   * Resize eligible applications to fill a Foundry V14 detached browser window.
-   *
-   * @returns {void}
-   */
-  _fxmUpdateDetachedWindowFit() {
-    const element = this.element?.[0] ?? this.element ?? null;
-    if (!element?.classList) return;
-
-    const enabled = this.constructor.FXMASTER_DETACHED_WINDOW_FIT === true && this._fxmIsDetachedHost();
-    if (!enabled) {
-      this._fxmDisableDetachedWindowFit();
-      return;
-    }
-
-    this._fxmDetachedHostActive = true;
-    element.classList.add("fxmaster-detached-fit");
-    const win = this._fxmHostWindow();
-
-    if (this._fxmDetachedFitWindow !== win) {
-      try {
-        this._fxmDetachedFitAbort?.abort?.();
-      } catch (err) {
-        logger.debug("FXMaster:", err);
-      }
-      const ac = new AbortController();
-      this._fxmDetachedFitAbort = ac;
-      this._fxmDetachedFitWindow = win;
-      win.addEventListener("resize", () => this._fxmApplyDetachedWindowFit(), { passive: true, signal: ac.signal });
-    }
-
-    this._fxmApplyDetachedWindowFit();
-  }
-
-  /**
-   * Apply the current detached browser-window dimensions to the application frame.
-   *
-   * @returns {void}
-   */
-  _fxmApplyDetachedWindowFit() {
-    if (this.constructor.FXMASTER_DETACHED_WINDOW_FIT !== true || !this._fxmIsDetachedHost()) return;
-    const win = this._fxmHostWindow();
-    const width = Math.max(320, Math.floor(win?.innerWidth ?? 0));
-    const height = Math.max(240, Math.floor(win?.innerHeight ?? 0));
-    this._fxmSuspendPositionPersistence = true;
-    try {
-      this.setPosition?.({ top: 0, left: 0, width, height });
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    } finally {
-      this._fxmSuspendPositionPersistence = false;
-    }
-  }
-
-  /**
-   * Remove detached browser-window fit state.
-   *
-   * @returns {void}
-   */
-  _fxmDisableDetachedWindowFit() {
-    const element = this.element?.[0] ?? this.element ?? null;
-    element?.classList?.remove?.("fxmaster-detached-fit");
-    try {
-      this._fxmDetachedFitAbort?.abort?.();
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-    this._fxmDetachedFitAbort = null;
-    this._fxmDetachedFitWindow = null;
   }
 
   /** @override */
@@ -1460,8 +1385,8 @@ export class FXMasterBaseFormV2 extends Base {
     if (!root) return;
 
     const directionParams = ["direction", "flowDirection", "waveDirection"];
-    const tooltipDirection = String(game?.settings?.get?.(packageId, "tooltipDirection") ?? "UP").toUpperCase();
-    const direction = ["UP", "DOWN", "LEFT", "RIGHT"].includes(tooltipDirection) ? tooltipDirection : "UP";
+    const direction = getFxmasterTooltipDirection();
+    const tooltipsEnabled = game.settings.get(packageId, "enableTooltips");
 
     for (const toggle of root.querySelectorAll('input[name$="_synchronizedDirection"]')) {
       const prefix = this._fxmSynchronizedDirectionPrefix(toggle.name);
@@ -1469,7 +1394,7 @@ export class FXMasterBaseFormV2 extends Base {
       const enabled = this._fxmReadInputValue(toggle) === true;
       const context = this._fxmSynchronizedDirectionContext();
       const locked = enabled && (CONFIG.fxmaster?.hasSynchronizedDirectionSource?.(context) ?? false);
-      const tooltip = locked ? this._fxmSynchronizedDirectionTooltip(context) : "";
+      const tooltip = locked && tooltipsEnabled ? this._fxmSynchronizedDirectionTooltip(context) : "";
 
       for (const param of directionParams) {
         const name = `${prefix}_${param}`;
@@ -1481,15 +1406,14 @@ export class FXMasterBaseFormV2 extends Base {
           if (!["input", "select", "textarea"].includes(tag)) continue;
           if (control.dataset.fxmOriginalTooltip === undefined)
             control.dataset.fxmOriginalTooltip = control.dataset.tooltip ?? "";
-          if (control.dataset.fxmOriginalTooltipDirection === undefined) {
-            control.dataset.fxmOriginalTooltipDirection = control.dataset.tooltipDirection ?? "";
-          }
 
           control.disabled = locked;
           if (locked) {
             control.setAttribute("aria-disabled", "true");
-            control.dataset.tooltip = tooltip;
-            control.dataset.tooltipDirection = direction;
+            if (tooltip) {
+              control.dataset.tooltip = tooltip;
+              setTooltipDirection(control, direction);
+            }
             let hidden = control.parentElement?.querySelector(
               `input[type="hidden"][name="${CSS.escape(name)}"][data-fxm-synchronized-direction-hidden="true"]`,
             );
@@ -1504,11 +1428,9 @@ export class FXMasterBaseFormV2 extends Base {
           } else {
             control.removeAttribute("aria-disabled");
             const originalTip = control.dataset.fxmOriginalTooltip ?? "";
-            const originalDir = control.dataset.fxmOriginalTooltipDirection ?? "";
             if (originalTip) control.dataset.tooltip = originalTip;
             else delete control.dataset.tooltip;
-            if (originalDir) control.dataset.tooltipDirection = originalDir;
-            else delete control.dataset.tooltipDirection;
+            setTooltipDirection(control, originalTip ? direction : null);
             for (const hidden of root.querySelectorAll(
               `input[type="hidden"][name="${CSS.escape(name)}"][data-fxm-synchronized-direction-hidden="true"]`,
             )) {

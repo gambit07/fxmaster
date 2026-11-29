@@ -1,5 +1,5 @@
+import { clamp, resolveDimensions, backgroundResetSignature, BackgroundProgressClock } from "./background-runtime.js";
 import {
-  PARTICLE_BACKGROUND_STATE_PROFILE,
   normalizeParticleBackgroundTimestamp,
   particleBackgroundDurationSeconds,
   particleBackgroundMode,
@@ -14,24 +14,9 @@ function finiteNumber(value, fallback = 0) {
   return Number.isFinite(numeric) ? numeric : fallback;
 }
 
-function clamp(value, min, max, fallback = min) {
-  return Math.max(min, Math.min(max, finiteNumber(value, fallback)));
-}
-
 function smoothstep01(value) {
   const t = clamp(value, 0, 1, 0);
   return t * t * (3 - 2 * t);
-}
-
-function resolveDimensions(source) {
-  const dimensions = source?.dimensions ?? source ?? canvas?.dimensions ?? {};
-  const rect = dimensions.sceneRect ?? dimensions.rect ?? {};
-  const x = Number(rect.x ?? dimensions.sceneX ?? 0) || 0;
-  const y = Number(rect.y ?? dimensions.sceneY ?? 0) || 0;
-  const width = Math.max(1, Number(rect.width ?? rect.w ?? dimensions.sceneWidth ?? dimensions.width ?? 1) || 1);
-  const height = Math.max(1, Number(rect.height ?? rect.h ?? dimensions.sceneHeight ?? dimensions.height ?? 1) || 1);
-  const gridSize = Math.max(1, Number(dimensions.size ?? canvas?.dimensions?.size ?? 100) || 100);
-  return { x, y, width, height, gridSize };
 }
 
 function parseHexColorInt(value, fallback = 0xffffff) {
@@ -140,7 +125,7 @@ function resolveDescriptorTextures(descriptor, options) {
 /**
  * Sprite-backed persistent background used by Autumn Leaves and future scatter profiles. The shared store owns positions and physics while this class owns only the PIXI display objects for one particle runtime.
  */
-export class ScatterBackgroundSurface {
+export class ScatterBackgroundSurface extends BackgroundProgressClock {
   constructor({
     descriptor = null,
     uid = "scatter-background",
@@ -149,6 +134,7 @@ export class ScatterBackgroundSurface {
     dimensions = null,
     trailStore = null,
   } = {}) {
+    super();
     this.type = "scatter";
     this.uid = String(uid ?? "scatter-background");
     this.sourceDescriptor = descriptor ?? null;
@@ -282,19 +268,7 @@ export class ScatterBackgroundSurface {
   }
 
   _storeResetSignature() {
-    const background = this.state?.background ?? {};
-    const movement = this.state?.backgroundMovement ?? {};
-    return [
-      this.uid,
-      this.mode,
-      background.profile ?? 0,
-      background.revision ?? 0,
-      background.startedAt ?? "",
-      background.patternSeed ?? "",
-      movement.profile ?? 0,
-      movement.revision ?? 0,
-      movement.startedAt ?? "",
-    ].join(":");
+    return backgroundResetSignature.call(this);
   }
 
   _configureStore() {
@@ -410,51 +384,6 @@ export class ScatterBackgroundSurface {
       sprite.__fxmScatterTextureIndex = leaf.textureIndex;
       this._sprites.push(sprite);
     }
-  }
-
-  _resolveStartedAt(now) {
-    const profile = Number(this.state?.background?.profile);
-    const storedStartedAt =
-      profile === PARTICLE_BACKGROUND_STATE_PROFILE
-        ? normalizeParticleBackgroundTimestamp(this.state?.background?.startedAt, now)
-        : null;
-
-    if (storedStartedAt !== null) {
-      this._localStartedAtEpoch = null;
-      return storedStartedAt;
-    }
-
-    this._localStartedAtEpoch ??= now;
-    return this._localStartedAtEpoch;
-  }
-
-  _syncProgressClock(now, tick) {
-    const nowMs = normalizeParticleBackgroundTimestamp(now, Date.now()) ?? particleBackgroundNow();
-    const monotonicTick = Number.isFinite(Number(tick)) ? Number(tick) : particleBackgroundMonotonicNow();
-
-    if (this.mode !== "accumulate") {
-      this._progressClockSignature = "full";
-      this._progressBase = 1;
-      this._progressBaseTick = monotonicTick;
-      return;
-    }
-
-    const startedAt = this._resolveStartedAt(nowMs);
-    const revision = Number(this.state?.background?.revision) || 0;
-    const profile = Number(this.state?.background?.profile) || 0;
-    const signature = `${startedAt}:${this.durationSeconds}:${revision}:${profile}`;
-    if (signature === this._progressClockSignature) return;
-
-    this._progressClockSignature = signature;
-    this._progressBase = clamp((nowMs - startedAt) / (this.durationSeconds * 1000), 0, 1, 0);
-    this._progressBaseTick = monotonicTick;
-  }
-
-  progressAt(now = particleBackgroundNow(), tick = particleBackgroundMonotonicNow()) {
-    if (this.mode !== "accumulate") return 1;
-    this._syncProgressClock(now, tick);
-    const elapsed = Math.max(0, Number(tick) - this._progressBaseTick);
-    return clamp(this._progressBase + elapsed / (this.durationSeconds * 1000), 0, 1, 0);
   }
 
   /**

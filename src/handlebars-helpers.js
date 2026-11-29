@@ -1,10 +1,14 @@
+import { getFxmasterTooltipDirection, getParameterTooltipText } from "./common/tooltips.js";
+export { getFxmasterTooltipDirection } from "./common/tooltips.js";
+import { getSceneLevelLabel } from "./utils/compat.js";
 import { ALL_LEVELS_SELECTION, packageId } from "./constants.js";
 import { getSceneLevels } from "./utils/compat.js";
 import { resolveDarknessActivationEnabled } from "./utils/darkness.js";
 import { logger } from "./logger.js";
 import { isCompassDirectionParameter } from "./common/compass-direction.js";
 import { isMinuteLabelParameter } from "./common/parameter-label-output.js";
-import { compressNormalizedRangeValue } from "./common/effect-parameter-normalization.js";
+import { isPlacementParameter, renderPlacementToggleTrack } from "./common/placement-toggle.js";
+import { rangeInputConfig } from "./common/effect-parameter-normalization.js";
 
 const FXMASTER_PLUS_ID = "fxmaster-plus";
 const PSFX_AMBIENCE_MODULE_ID = "psfx-ambience";
@@ -15,19 +19,6 @@ const PSFX_DEFAULT_SOUND_RULE_IDS = new Set([
   "psfx-ambience-lightning-bolts",
   "psfx-ambience-thunder",
 ]);
-const PLACEMENT_ICON_CLASS_MAP = {
-  belowTokens: "fa-user",
-  belowTiles: "fa-table-cells-large",
-  belowForeground: "fa-image",
-};
-
-const PLACEMENT_SHORT_LABEL_MAP = {
-  belowTokens: "Tokens",
-  belowTiles: "Tiles",
-  belowForeground: "Foreground",
-};
-
-const VALID_TOOLTIP_DIRECTIONS = new Set(["UP", "DOWN", "LEFT", "RIGHT"]);
 const loggedSoundFxDebugKeys = new Set();
 
 function isPsfxAmbienceModulePresent() {
@@ -47,99 +38,33 @@ function debugSoundFxOnce(key, err) {
 }
 
 /**
- * Determine whether a parameter uses the compact placement-toggle presentation.
- *
- * @param {string} paramName
- * @returns {boolean}
- */
-function isPlacementParameter(paramName) {
-  return Object.prototype.hasOwnProperty.call(PLACEMENT_ICON_CLASS_MAP, String(paramName));
-}
-
-/**
- * Resolve the configured FXMaster tooltip direction.
- *
- * @param {string|null|undefined} [fallbackDirection="UP"]
- * @returns {"UP"|"DOWN"|"LEFT"|"RIGHT"}
- */
-export function getFxmasterTooltipDirection(fallbackDirection = "UP") {
-  const configuredDirection = String(game?.settings?.get?.(packageId, "tooltipDirection") ?? "")
-    .trim()
-    .toUpperCase();
-  if (VALID_TOOLTIP_DIRECTIONS.has(configuredDirection)) return configuredDirection;
-
-  const fallback = String(fallbackDirection ?? "UP")
-    .trim()
-    .toUpperCase();
-  if (VALID_TOOLTIP_DIRECTIONS.has(fallback)) return fallback;
-
-  return "UP";
-}
-
-/**
- * Resolve the localized tooltip text for a parameter definition.
- *
- * @param {Record<string, any>|null|undefined} parameterConfig
- * @returns {string}
- */
-function getParameterTooltipText(parameterConfig) {
-  const explicitKey = typeof parameterConfig?.tooltip === "string" ? parameterConfig.tooltip.trim() : "";
-  if (explicitKey && game.i18n.has(explicitKey)) {
-    return game.i18n.localize(explicitKey);
-  }
-
-  const labelKey = typeof parameterConfig?.label === "string" ? parameterConfig.label : null;
-  const leaf = labelKey?.replace(/^FXMASTER\.Params\./, "");
-  const hintKey = leaf ? `FXMASTER.ParamTooltips.${leaf}` : "";
-  return hintKey && game.i18n.has(hintKey) ? game.i18n.localize(hintKey) : "";
-}
-
-/**
  * Build escaped tooltip attributes for a tooltip-enabled element.
  *
  * @param {string} tipText
- * @param {string} tipDirection
+ * @param {string|null} tipDirection
  * @returns {string}
  */
 function buildTooltipAttributeString(tipText, tipDirection) {
   if (!tipText) return "";
   const escapedText = Handlebars.escapeExpression(String(tipText));
-  const escapedDirection = Handlebars.escapeExpression(String(tipDirection || "UP"));
-  return ` data-tooltip="${escapedText}" data-tooltip-direction="${escapedDirection}"`;
+  const placement = tipDirection ? ` data-tooltip-direction="${tipDirection}"` : "";
+  return ` data-tooltip="${escapedText}"${placement}`;
 }
 
 /**
  * Resolve tooltip metadata for a parameter definition.
  *
  * @param {Record<string, any>|null|undefined} parameterConfig
- * @returns {{ text: string, direction: string, attrs: string }}
+ * @returns {{ text: string, direction: string|null, attrs: string }}
  */
 function getParameterTooltipMeta(parameterConfig) {
   const text = getParameterTooltipText(parameterConfig);
-  const direction = getFxmasterTooltipDirection(parameterConfig?.tooltipDirection ?? "UP");
+  const direction = getFxmasterTooltipDirection();
   return {
     text,
     direction,
     attrs: buildTooltipAttributeString(text, direction),
   };
-}
-
-/**
- * Resolve the compact placement-toggle label for a parameter.
- *
- * @param {string} paramName
- * @param {string} localizedLabel
- * @returns {string}
- */
-function getPlacementShortLabel(paramName, localizedLabel) {
-  const configured = PLACEMENT_SHORT_LABEL_MAP[String(paramName)] ?? "";
-  if (configured) return configured;
-
-  if (typeof localizedLabel === "string" && localizedLabel.length) {
-    return localizedLabel.replace(/^below\s+/i, "").trim() || localizedLabel;
-  }
-
-  return String(paramName ?? "").trim();
 }
 
 /**
@@ -173,34 +98,6 @@ function renderMultiSelectQuickSelections(parameterConfig = {}) {
 }
 
 /**
- * Return the active scene level documents as a plain array.
- *
- * @param {Scene|null|undefined} [scene=canvas?.scene ?? null]
- * @returns {Array<any>}
- */
-function getSceneLevelDocuments(scene = canvas?.scene ?? null) {
-  return getSceneLevels(scene);
-}
-
-/**
- * Resolve a display label for a Level document.
- *
- * @param {any} level
- * @returns {string}
- */
-function getSceneLevelLabel(level) {
-  const candidates = [level?.name, level?.label, level?.title, level?.id];
-
-  for (const candidate of candidates) {
-    if (candidate == null) continue;
-    const text = String(candidate).trim();
-    if (text) return text;
-  }
-
-  return String(level?.id ?? game.i18n.localize("FXMASTER.Common.Unknown"));
-}
-
-/**
  * Build the management-app multi-select option list for scene levels.
  *
  * @param {Scene|null|undefined} [scene=canvas?.scene ?? null]
@@ -214,7 +111,7 @@ function getSceneLevelMultiSelectChoices(scene = canvas?.scene ?? null) {
     },
   ];
 
-  for (const level of getSceneLevelDocuments(scene)) {
+  for (const level of getSceneLevels(scene)) {
     const id = String(level?.id ?? "").trim();
     if (!id) continue;
     choices.push({ value: id, label: getSceneLevelLabel(level) });
@@ -232,7 +129,7 @@ function getSceneLevelMultiSelectChoices(scene = canvas?.scene ?? null) {
  * @returns {boolean}
  */
 function sceneHasMultipleLevels(scene = canvas?.scene ?? null) {
-  return getSceneLevelDocuments(scene).length > 1;
+  return getSceneLevels(scene).length > 1;
 }
 
 /**
@@ -254,7 +151,7 @@ function normalizeSceneLevelUiSelection(rawValue, scene = canvas?.scene ?? null)
       ? []
       : [rawValue];
   const levelIds = new Set(
-    getSceneLevelDocuments(scene)
+    getSceneLevels(scene)
       .map((level) => String(level?.id ?? ""))
       .filter(Boolean),
   );
@@ -371,8 +268,8 @@ function getSoundFxEligibleTypesCached() {
  * @param {string} paramName
  * @returns {boolean}
  */
-export function isSoundFxParameterVisible(kind, type, paramName) {
-  if (paramName === "soundFxManualSoundIds") return isSoundFxManualSoundParameterVisible(kind, type);
+export function isSoundFxParameterVisible(kind, type, paramName, scope) {
+  if (paramName === "soundFxManualSoundIds") return isSoundFxManualSoundParameterVisible(kind, type, scope);
   if (paramName !== "soundFxEnabled") return true;
 
   try {
@@ -391,12 +288,12 @@ export function isSoundFxParameterVisible(kind, type, paramName) {
   }
 }
 
-function isSoundFxManualSoundParameterVisible(kind, type) {
+function isSoundFxManualSoundParameterVisible(kind, type, scope) {
   try {
     const plusActive = !!game?.modules?.get?.(FXMASTER_PLUS_ID)?.active;
     if (!plusActive) return false;
     const fn = CONFIG?.fxmaster?.hasSoundFxManualSoundChoices;
-    return typeof fn === "function" ? !!fn(kind, type) : false;
+    return typeof fn === "function" ? !!fn(kind, type, scope) : false;
   } catch (err) {
     debugSoundFxOnce(`Failed to resolve Sound FX manual sound visibility for ${kind}:${type}.`, err);
     return false;
@@ -407,6 +304,8 @@ function isManagementParameterVisible(kind, type, paramName) {
   const definitions = kind === "particle" ? CONFIG?.fxmaster?.particleEffects : CONFIG?.fxmaster?.filterEffects;
   const parameters = definitions?.[type]?.parameters;
   if (!parameters || !Object.hasOwn(parameters, paramName)) return false;
+  const parameter = parameters[paramName];
+  if (parameter?.regionOnly && parameter.type === "filter-actions") return false;
 
   if (paramName === "levels") return sceneHasMultipleLevels();
   if (paramName === "synchronizedDirection") return isFxMasterPlusActive();
@@ -465,30 +364,12 @@ function soundFxManualChoicesForEffect(effectCls, current, direct = null) {
   }
 }
 
-function normalizedRangeDisplayValue(parameterConfig, value) {
-  const range = parameterConfig?.__fxmInternalRange;
-  const numeric = Number(value);
-  if (!range || !Number.isFinite(numeric)) return value;
-
-  const uiMin = Number(parameterConfig.min ?? 0);
-  const uiMax = Number(parameterConfig.max ?? 1);
-  const internalMin = Number(range.min);
-  const internalMax = Number(range.max);
-  if (![uiMin, uiMax, internalMin, internalMax].every(Number.isFinite)) return numeric;
-
-  const epsilon = 1e-9;
-  const outsideUiRange = numeric < uiMin - epsilon || numeric > uiMax + epsilon;
-  const insideInternalRange =
-    numeric >= Math.min(internalMin, internalMax) - epsilon && numeric <= Math.max(internalMin, internalMax) + epsilon;
-  return outsideUiRange && insideInternalRange ? compressNormalizedRangeValue(parameterConfig, numeric) : numeric;
-}
-
 function synchronizedDirectionFormContext() {
   const sceneId = canvas?.scene?.id ?? null;
   return sceneId ? { scope: "scene", sceneId } : null;
 }
 
-function synchronizedDirectionControlMeta(paramName, options = {}) {
+function synchronizedDirectionControlMeta(paramName, options, tooltipsEnabled) {
   if (!isDirectionControlParameter(paramName)) return { disabled: false, attrs: "", hidden: "" };
   const enabled = CONFIG.fxmaster?.synchronizedDirectionOptionEnabled?.(options) ?? false;
   if (!enabled) return { disabled: false, attrs: ' data-fxm-synchronized-direction-control="true"', hidden: "" };
@@ -497,8 +378,10 @@ function synchronizedDirectionControlMeta(paramName, options = {}) {
   const source = CONFIG.fxmaster?.getSynchronizedDirectionSourceLabel?.("", context) ?? "";
   if (!source) return { disabled: false, attrs: ' data-fxm-synchronized-direction-control="true"', hidden: "" };
 
-  const tooltip = game.i18n.format("FXMASTER.ParamTooltips.SynchronizedDirectionControlledBy", { source });
-  const direction = getFxmasterTooltipDirection("UP");
+  const tooltip = tooltipsEnabled
+    ? game.i18n.format("FXMASTER.ParamTooltips.SynchronizedDirectionControlledBy", { source })
+    : "";
+  const direction = getFxmasterTooltipDirection();
   return {
     disabled: true,
     attrs: ` data-fxm-synchronized-direction-control="true"${buildTooltipAttributeString(
@@ -525,9 +408,6 @@ export function registerHandlebarsHelpers() {
       const raw = options?.[parameterName];
 
       let _default = raw == null || raw === "" ? defaultValue : raw;
-      if (parameterConfig.type === "range") {
-        _default = normalizedRangeDisplayValue(parameterConfig, _default);
-      }
       if (parameterName === "darknessActivationEnabled") {
         _default = resolveDarknessActivationEnabled({
           darknessActivationEnabled: raw,
@@ -555,7 +435,7 @@ export function registerHandlebarsHelpers() {
       const tooltipsEnabled = game.settings.get(packageId, "enableTooltips") ?? true;
       const tooltipMeta = tooltipsEnabled
         ? getParameterTooltipMeta(parameterConfig)
-        : { text: "", direction: "UP", attrs: "" };
+        : { text: "", direction: null, attrs: "" };
       const tipText = tooltipMeta.text;
       const tipDir = tooltipMeta.direction;
       const tipAttrs = tooltipMeta.attrs;
@@ -565,7 +445,7 @@ export function registerHandlebarsHelpers() {
       const labelOutputAttrs = isMinuteLabelParameter(parameterName, parameterConfig)
         ? ' data-fxm-label-output="minutes"'
         : "";
-      const syncControl = synchronizedDirectionControlMeta(parameterName, options);
+      const syncControl = synchronizedDirectionControlMeta(parameterName, options, tooltipsEnabled);
       const disabledAttrs = syncControl.disabled ? ` disabled${syncControl.attrs}` : "";
 
       switch (parameterConfig.type) {
@@ -603,29 +483,13 @@ export function registerHandlebarsHelpers() {
           const inputId = `${safeId(nameBase)}_switch`;
 
           if (isPlacementParameter(parameterName)) {
-            const iconClass = Handlebars.escapeExpression(
-              `fa-solid ${PLACEMENT_ICON_CLASS_MAP[String(parameterName)] ?? "fa-sliders"}`,
-            );
-            const shortLabel = Handlebars.escapeExpression(getPlacementShortLabel(parameterName, localizedLabel));
             return `
             <div class="fxmaster-input-checkbox fxmaster-input-checkbox--placement"${tipAttrs}>
               <label class="fxmaster-placement-toggle"${tipAttrs}>
                 <input id="${inputId}" type="checkbox"
                        name="${nameBase}" ${checked} data-action="updateParam"
                        aria-label="${ariaLabel}" />
-                <span class="fxmaster-placement-toggle-slider" aria-hidden="true"${tipAttrs}>
-                  <span class="fxmaster-placement-toggle-content">
-                    <span class="fxmaster-placement-toggle-label fxmaster-placement-toggle-label--full">${ariaLabel}</span>
-                    <span class="fxmaster-placement-toggle-label fxmaster-placement-toggle-label--short">
-                      <span class="fxmaster-placement-toggle-arrow">↓</span>
-                      <span class="fxmaster-placement-toggle-short-text">${shortLabel}</span>
-                    </span>
-                    <span class="fxmaster-placement-toggle-compact">
-                      <span class="fxmaster-placement-toggle-arrow fxmaster-placement-toggle-arrow--compact">↓</span>
-                      <i class="${iconClass} fxmaster-placement-toggle-icon fxmaster-placement-toggle-icon--compact"></i>
-                    </span>
-                  </span>
-                </span>
+                ${renderPlacementToggleTrack(parameterName, localizedLabel, tipAttrs)}
               </label>
             </div>
           `;
@@ -644,16 +508,19 @@ export function registerHandlebarsHelpers() {
         }
 
         case "range": {
-          const val = Number(_default);
+          const range = rangeInputConfig(parameterConfig, _default);
+          const val = Number(range.value);
+          const storedAttr = range.dataset
+            ? ` data-fxm-stored-range="${Handlebars.escapeExpression(range.dataset.fxmStoredRange)}"`
+            : "";
           const inputId = `${safeId(nameBase)}_range`;
 
           return `
           <div class="fxmaster-input-range"${tipAttrs}>
-            <input id="${inputId}" type="range" name="${nameBase}" value="${val}" min="${parameterConfig.min}" max="${
-            parameterConfig.max
-          }" step="${
-            parameterConfig.step
-          }" data-action="updateParam"${compassAttrs}${labelOutputAttrs}${disabledAttrs} aria-label="${ariaLabel}" />
+            <input id="${inputId}" type="range" name="${nameBase}" value="${val}" min="${range.min}" max="${range.max}"
+                   step="${
+                     range.step
+                   }" data-action="updateParam"${storedAttr}${compassAttrs}${labelOutputAttrs}${disabledAttrs} aria-label="${ariaLabel}" />
             <output class="range-value" for="${inputId}">${val}</output>
             ${
               syncControl.disabled
@@ -776,7 +643,7 @@ export function registerHandlebarsHelpers() {
         case "multi-select": {
           const dynamicChoices =
             parameterName === "soundFxManualSoundIds"
-              ? soundFxManualChoicesForEffect(effectCls, Array.isArray(_default) ? _default : [])
+              ? soundFxManualChoicesForEffect(effectCls, Array.isArray(_default) ? _default : [], directSoundFxEffect)
               : null;
           const config = {
             name: nameBase,
@@ -788,7 +655,11 @@ export function registerHandlebarsHelpers() {
                   selected: choice.selected,
                 }))
               : Object.entries(parameterConfig.options || {}).map((i) => ({ value: i[0], label: i[1] })),
-            dataset: { action: "updateParam", tooltip: tipText, tooltipDirection: tipDir },
+            dataset: {
+              action: "updateParam",
+              ...(tipText && { tooltip: tipText }),
+              ...(tipText && tipDir && { tooltipDirection: tipDir }),
+            },
             localize: !Array.isArray(dynamicChoices),
           };
           const select = foundry.applications.fields.createMultiSelectInput(config);
@@ -801,7 +672,11 @@ export function registerHandlebarsHelpers() {
             name: nameBase,
             value: normalizeSceneLevelUiSelection(_default),
             options: getSceneLevelMultiSelectChoices(),
-            dataset: { action: "updateParam", tooltip: tipText, tooltipDirection: tipDir },
+            dataset: {
+              action: "updateParam",
+              ...(tipText && { tooltip: tipText }),
+              ...(tipText && tipDir && { tooltipDirection: tipDir }),
+            },
             localize: false,
           };
           const select = foundry.applications.fields.createMultiSelectInput(config);
@@ -819,9 +694,10 @@ export function registerHandlebarsHelpers() {
               const labelKey = String(action?.label ?? actionId);
               const label = Handlebars.escapeExpression(game.i18n?.localize?.(labelKey) ?? labelKey);
               const tooltipKey = typeof action?.tooltip === "string" ? action.tooltip : "";
-              const tooltip = tooltipKey
-                ? buildTooltipAttributeString(game.i18n?.localize?.(tooltipKey) ?? tooltipKey, tipDir)
-                : "";
+              const tooltip =
+                tooltipsEnabled && tooltipKey
+                  ? buildTooltipAttributeString(game.i18n?.localize?.(tooltipKey) ?? tooltipKey, tipDir)
+                  : "";
               return `<button type="button" class="fxmaster-particle-action" data-action="particleEffectAction" data-effect-action="${actionId}"${tooltip}>${icon}<span>${label}</span></button>`;
             })
             .join("");
@@ -840,13 +716,16 @@ export function registerHandlebarsHelpers() {
               const labelKey = String(action?.label ?? actionId);
               const label = Handlebars.escapeExpression(game.i18n?.localize?.(labelKey) ?? labelKey);
               const tooltipKey = typeof action?.tooltip === "string" ? action.tooltip : "";
-              const tooltip = tooltipKey
-                ? buildTooltipAttributeString(game.i18n?.localize?.(tooltipKey) ?? tooltipKey, tipDir)
-                : "";
+              const tooltip =
+                tooltipsEnabled && tooltipKey
+                  ? buildTooltipAttributeString(game.i18n?.localize?.(tooltipKey) ?? tooltipKey, tipDir)
+                  : "";
               return `<button type="button" class="fxmaster-filter-action" data-action="filterEffectAction" data-effect-action="${actionId}"${tooltip}>${icon}<span>${label}</span></button>`;
             })
             .join("");
-          return `<div class="fxmaster-filter-actions">${buttons}</div>`;
+          return `<div class="fxmaster-filter-actions"><input type="hidden" name="${Handlebars.escapeExpression(
+            nameBase,
+          )}" disabled>${buttons}</div>`;
         }
 
         default:

@@ -5,6 +5,7 @@
  */
 
 import { ellipseSteps, snappedStageMatrix } from "./viewport.js";
+import { estimateConstrainedRegionInradius } from "./polygon-inradius.js";
 import { logger } from "../logger.js";
 import { fxmGetRegionBehaviorEventGate } from "./foundry-public.js";
 /** Circle constant (`2π`). */
@@ -1210,9 +1211,8 @@ export function edgeFadeWorldWidth(placeable, pctLike) {
 export function estimateShapeInradiusWorld(shape) {
   if (!shape) return 0;
 
-  const raw = shape;
-  const data = typeof raw?.toObject === "function" ? raw.toObject() : raw;
-  const type = raw?.type ?? data?.type;
+  const data = shape;
+  const type = data.type;
 
   const num = (v, d = NaN) => {
     const n = Number(v);
@@ -1223,55 +1223,50 @@ export function estimateShapeInradiusWorld(shape) {
     return Number.isFinite(n) ? Math.max(0, n) : NaN;
   };
 
-  const b = raw?.bounds ?? data?.bounds;
+  const b = data.bounds;
   const bw = Number.isFinite(b?.width) ? Math.max(0, b.width) : NaN;
   const bh = Number.isFinite(b?.height) ? Math.max(0, b.height) : NaN;
   const minSide = Number.isFinite(bw) && Number.isFinite(bh) ? Math.min(bw, bh) : NaN;
 
+  const gridMetricScale = data.gridBased === true && data.grid?.isGridless !== true ? Math.SQRT1_2 : 1;
+
   if (type === "circle") {
-    const r = pos(raw?.radius ?? data?.radius);
-    if (Number.isFinite(r)) return r;
+    const r = pos(data.radius);
+    if (Number.isFinite(r)) return r * gridMetricScale;
     if (Number.isFinite(minSide)) return 0.5 * minSide;
   }
   if (type === "ellipse") {
-    const rx = pos(raw?.radiusX ?? data?.radiusX);
-    const ry = pos(raw?.radiusY ?? data?.radiusY);
-    if (Number.isFinite(rx) && Number.isFinite(ry)) return Math.min(rx, ry);
+    const rx = pos(data.radiusX);
+    const ry = pos(data.radiusY);
+    if (Number.isFinite(rx) && Number.isFinite(ry)) return Math.min(rx, ry) * gridMetricScale;
     if (Number.isFinite(minSide)) return 0.25 * minSide;
   }
   if (type === "rectangle" || type === "token") {
-    const w = pos(raw?.width ?? data?.width);
-    const h = pos(raw?.height ?? data?.height);
-    if (Number.isFinite(w) && Number.isFinite(h)) return 0.5 * Math.min(w, h);
+    const w = pos(data.width);
+    const h = pos(data.height);
+    if (Number.isFinite(w) && Number.isFinite(h)) return 0.5 * Math.min(w, h) * gridMetricScale;
     if (Number.isFinite(minSide)) return 0.5 * minSide;
   }
 
   if (type === "ring") {
-    const thick = pos(raw?.width ?? data?.width ?? raw?.thickness ?? data?.thickness);
-    if (Number.isFinite(thick) && thick > 0) return 0.5 * thick;
-
-    const outer = pos(raw?.outerRadius ?? data?.outerRadius ?? raw?.radius ?? data?.radius);
-    const inner = pos(raw?.innerRadius ?? data?.innerRadius);
-    if (Number.isFinite(outer) && Number.isFinite(inner)) return Math.max(0, 0.5 * (outer - inner));
-
-    const R = Number.isFinite(outer) ? outer : Number.isFinite(minSide) ? 0.5 * minSide : NaN;
-    const A = pos(raw?.area ?? data?.area);
-    if (Number.isFinite(R) && Number.isFinite(A) && A > 0) {
-      const ri2 = Math.max(0, R * R - A / Math.PI);
-      const ri = Math.sqrt(ri2);
-      return Math.max(0, 0.5 * (R - ri));
+    const radius = pos(data.radius);
+    const innerWidth = pos(data.innerWidth);
+    const outerWidth = pos(data.outerWidth);
+    if ([radius, innerWidth, outerWidth].every(Number.isFinite)) {
+      const inner = Math.max(0, radius - innerWidth);
+      const outer = radius + outerWidth;
+      return (inner > 0 ? (outer - inner) / 2 : outer) * gridMetricScale;
     }
-
     if (Number.isFinite(minSide)) return 0.125 * minSide;
   }
 
   if (type === "line") {
-    const A = pos(raw?.area ?? data?.area);
+    const A = pos(data.area);
 
-    const thick = pos(raw?.width ?? data?.width ?? raw?.thickness ?? data?.thickness);
-    if (Number.isFinite(thick) && thick > 0) return 0.5 * thick;
+    const thick = pos(data.width);
+    if (Number.isFinite(thick) && thick > 0) return 0.5 * thick * gridMetricScale;
 
-    const L = pos(raw?.length ?? data?.length ?? raw?.distance ?? data?.distance);
+    const L = pos(data.length);
     const major = Number.isFinite(bw) && Number.isFinite(bh) ? Math.max(bw, bh) : NaN;
     const len = Number.isFinite(L) && L > 0 ? L : major;
     if (Number.isFinite(A) && A > 0 && Number.isFinite(len) && len > 0) {
@@ -1283,31 +1278,31 @@ export function estimateShapeInradiusWorld(shape) {
   }
 
   if (type === "cone") {
-    const R = pos(raw?.radius ?? data?.radius ?? raw?.distance ?? data?.distance);
-    const angleDeg = pos(raw?.angle ?? data?.angle);
+    const R = pos(data.radius);
+    const angleDeg = pos(data.angle);
     if (Number.isFinite(R) && Number.isFinite(angleDeg) && angleDeg > 0) {
       const theta = (angleDeg * Math.PI) / 180;
       const s = Math.sin(theta / 2);
       const rin = (R * s) / (1 + s);
-      if (Number.isFinite(rin) && rin > 0) return rin;
+      if (Number.isFinite(rin) && rin > 0) return rin * gridMetricScale;
     }
     if (Number.isFinite(minSide)) return 0.25 * minSide;
   }
 
   if (type === "emanation") {
-    const base = raw?.shape ?? raw?.base ?? raw?.sourceShape ?? raw?.source ?? data?.shape ?? data?.base;
-    const dist = pos(raw?.distance ?? data?.distance ?? raw?.padding ?? data?.padding ?? raw?.offset ?? data?.offset);
-    if (base && Number.isFinite(dist)) {
-      const r0 = estimateShapeInradiusWorld(base);
-      if (Number.isFinite(r0) && r0 > 0) return r0 + dist;
+    const base = data.base;
+    const radius = pos(data.radius);
+    if (base && Number.isFinite(radius)) {
+      const inradius = estimateShapeInradiusWorld(base);
+      if (Number.isFinite(inradius) && inradius > 0) return inradius + radius * gridMetricScale;
     }
     if (Number.isFinite(minSide)) return 0.25 * minSide;
   }
 
   if (Number.isFinite(minSide)) return 0.25 * minSide;
 
-  const w = pos(raw?.width ?? data?.width);
-  const h = pos(raw?.height ?? data?.height);
+  const w = pos(data.width);
+  const h = pos(data.height);
   if (Number.isFinite(w) && Number.isFinite(h)) return 0.25 * Math.min(w, h);
 
   return 0;
@@ -1322,14 +1317,9 @@ export function estimateShapeInradiusWorld(shape) {
  * @returns {number}
  */
 export function estimateRegionInradius(placeable) {
-  const constrained = regionConstrainedPolygons(placeable);
-  if (constrained) {
-    const b = regionWorldBounds(placeable) ?? regionWorldBoundsAligned(placeable);
-    if (b && [b.minX, b.minY, b.maxX, b.maxY].every(Number.isFinite)) {
-      const w = Math.max(1e-6, b.maxX - b.minX);
-      const h = Math.max(1e-6, b.maxY - b.minY);
-      return Math.max(1e-6, 0.25 * Math.min(w, h));
-    }
+  if (regionHasRestrictedGeometry(placeable)) {
+    const tree = placeable?.animationState?.polygonTree ?? _regionDocument(placeable)?.polygonTree;
+    return estimateConstrainedRegionInradius(tree);
   }
 
   const shapes = placeable?.animationState?.shapes ?? placeable?.document?.shapes ?? [];

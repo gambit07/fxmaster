@@ -366,13 +366,13 @@ export function FXMasterFilterEffectMixin(Base) {
       }
 
       try {
-        const r = this.__fxmFilterContext?.renderer ?? canvas?.app?.renderer;
+        const r = filterSystem?.renderer ?? this.__fxmFilterContext?.renderer ?? canvas?.app?.renderer;
 
         const area = this.filterArea instanceof PIXI.Rectangle ? this.filterArea : r?.screen ?? { width: 1, height: 1 };
         const wCSS = Math.max(1, Number(area.width) || 1);
         const hCSS = Math.max(1, Number(area.height) || 1);
 
-        const safe = safeResolutionForCssArea(wCSS, hCSS);
+        const safe = safeResolutionForCssArea(wCSS, hCSS, r);
         if (!Number.isFinite(this.resolution) || this.resolution > safe || this.resolution <= 0) {
           this.resolution = safe;
         }
@@ -749,6 +749,45 @@ export function FXMasterFilterEffectMixin(Base) {
       u.uEdges ??= new Float32Array(maxEdges * 4);
       if (typeof u.uEdgeCount !== "number") u.uEdgeCount = 0;
       if (typeof u.uSmoothKWorld !== "number") u.uSmoothKWorld = 0.0;
+    }
+    /** Resolve an optional tint without changing an omitted enable state. */
+    _resolveTintFromOptions(options = {}) {
+      let rgb = null,
+        hasRGB = false,
+        enabled;
+      const pickApply = (obj) => (obj && typeof obj.apply === "boolean" ? obj.apply : undefined);
+
+      if (options.color && typeof options.color === "object" && "value" in options.color) {
+        const parsed = this.parseColorOption(options.color, { defaultHex: "#ffffff" });
+        if (parsed) {
+          rgb = parsed;
+          hasRGB = true;
+        }
+        enabled = pickApply(options.color);
+      }
+      if (!hasRGB) {
+        const flat = typeof options.color === "string" ? options.color : undefined;
+        if (flat) {
+          const parsed = this.parseColorOption(flat, { defaultHex: "#ffffff" });
+          if (parsed) {
+            rgb = parsed;
+            hasRGB = true;
+          }
+        }
+      }
+      return { rgb, hasRGB, enabled };
+    }
+  };
+}
+
+/** Add scene-rectangle locking to filters that opt into the shared apply path. */
+export function FXMasterSceneFilterEffectMixin(Base) {
+  return class extends FXMasterFilterEffectMixin(Base) {
+    apply(filterSystem, input, output, clear, currentState) {
+      return this.applyWithLock(filterSystem, input, output, clear, currentState, {
+        area: "sceneRect",
+        setDeviceToCss: false,
+      });
     }
   };
 }

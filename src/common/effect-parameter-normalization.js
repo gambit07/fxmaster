@@ -89,7 +89,7 @@ function normalizedUiStep(uiMin) {
  * @returns {boolean}
  */
 function shouldNormalizeRangeParameter(key, parameter) {
-  if (!parameter || parameter.type !== "range") return false;
+  if (!parameter || parameter.type !== "range" || parameter.normalizeRange === false) return false;
   if (!NORMALIZED_RANGE_KEYS.has(key) && !NORMALIZED_RANGE_SUFFIXES.some((suffix) => key.endsWith(suffix)))
     return false;
 
@@ -123,8 +123,8 @@ export function compressNormalizedRangeValue(parameter, value) {
   if (raw === 0 && internalMin > 0 && uiMin === 0) return 0;
 
   const t = (clampRange(raw, internalMin, internalMax, internalMin) - internalMin) / (internalMax - internalMin);
-  const decimals = Number(parameter.decimals ?? 3);
-  return round(uiMin + t * (uiMax - uiMin), decimals);
+  const stored = uiMin + t * (uiMax - uiMin);
+  return parameter.displayInGridSpaces ? stored : round(stored, Number(parameter.decimals ?? 3));
 }
 
 /**
@@ -150,6 +150,49 @@ export function expandNormalizedRangeValue(parameter, value) {
 
   const t = (clampRange(raw, uiMin, uiMax, uiMin) - uiMin) / (uiMax - uiMin || 1);
   return internalMin + t * (internalMax - internalMin);
+}
+
+/** Build slider bounds and a display value from an authored option. */
+export function rangeInputConfig(parameter, stored) {
+  const raw = stored?.value ?? stored;
+  const internal = parameter.__fxmInternalRange;
+  let bounds = parameter;
+  let value = raw;
+  let preserveStored = false;
+
+  if (parameter.displayInGridSpaces && internal) {
+    bounds = internal;
+    const size = expandNormalizedRangeValue(parameter, raw ?? parameter.value);
+    const steps = Math.round((size - bounds.min) / bounds.step);
+    value = round(bounds.min + steps * bounds.step, bounds.decimals);
+    preserveStored = true;
+  } else if (parameter.legacyMax !== undefined && raw > parameter.max) {
+    value = parameter.max;
+    preserveStored = true;
+  } else if (internal && raw != null && raw !== "") {
+    const numeric = Number(raw);
+    if (Number.isFinite(numeric)) {
+      const outside = numeric < parameter.min - 1e-9 || numeric > parameter.max + 1e-9;
+      value =
+        outside && numeric >= internal.min - 1e-9 && numeric <= internal.max + 1e-9
+          ? compressNormalizedRangeValue(parameter, numeric)
+          : numeric;
+    }
+  }
+
+  const config = { min: bounds.min, max: bounds.max, step: bounds.step, value };
+  if (preserveStored) config.dataset = { fxmStoredRange: String(raw ?? "") };
+  return config;
+}
+
+/** Preserve the exact stored number on untouched controls, including values between display steps. */
+export function storedRangeInputValue(parameter, input, value) {
+  const prior = input.dataset?.fxmStoredRange;
+  if (prior === undefined) return value;
+
+  const stored = prior === "" ? null : Number(prior);
+  if (!input.dataset.fxmRangeEdited && Number(value) === rangeInputConfig(parameter, stored).value) return stored;
+  return parameter.displayInGridSpaces ? compressNormalizedRangeValue(parameter, value) : value;
 }
 
 /**
@@ -399,6 +442,7 @@ function normalizeParameterMap(kind, source, group) {
   const tokenTrailsOrder = hasTokenTrailsToggle
     ? [
         "tokenTrailsEnabled",
+        ...(Object.hasOwn(parameters, "bobStationaryTokens") ? ["bobStationaryTokens"] : []),
         ...Object.keys(parameters).filter((key) => key !== "tokenTrailsEnabled" && key.startsWith("tokenTrail")),
       ]
     : [];

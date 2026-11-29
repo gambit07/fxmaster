@@ -1,3 +1,4 @@
+import { userCanUpdateToken } from "../../utils/token-helpers.js";
 /**
  * Foundry Query transport for live and persisted particle-background disturbances.
  *
@@ -89,20 +90,6 @@ function getTokenDocument(scene, tokenId) {
     if (embedded) return embedded;
   } catch (_err) {}
   return collectionValues(scene.tokens).find((token) => String(token?.id ?? "") === id) ?? null;
-}
-
-function userCanUpdateToken(user, tokenDocument) {
-  if (!user || !tokenDocument) return false;
-  try {
-    const result = tokenDocument.canUserModify?.(user, "update");
-    if (typeof result === "boolean") return result;
-  } catch (_err) {}
-  try {
-    const owner = globalThis.CONST?.DOCUMENT_OWNERSHIP_LEVELS?.OWNER ?? 3;
-    return !!tokenDocument.testUserPermission?.(user, owner);
-  } catch (_err) {
-    return !!user.isGM;
-  }
 }
 
 function normalizePoint(value) {

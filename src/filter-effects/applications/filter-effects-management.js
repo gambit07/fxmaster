@@ -314,15 +314,7 @@ export class FilterEffectsManagement extends FXMasterBaseFormV2 {
   }
 
   async close(options) {
-    const passive = {};
-
-    for (const [type, filterDB] of Object.entries(CONFIG.fxmaster.filterEffects)) {
-      const optionsObj = FilterEffectsManagement.gatherFilterOptions(filterDB, this.element);
-      if (optionsObj && typeof optionsObj === "object") delete optionsObj.levels;
-      passive[type] = optionsObj;
-    }
-
-    game.settings.set(packageId, "passiveFilterConfig", passive);
+    await this._savePassiveEffectOptions("passiveFilterConfig", CONFIG.fxmaster.filterEffects);
 
     for (const effectDef of Object.values(CONFIG.fxmaster.filterEffects ?? {})) {
       try {

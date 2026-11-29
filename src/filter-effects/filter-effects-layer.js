@@ -600,8 +600,6 @@ export class FilterEffectsLayer extends BaseEffectsLayer {
 
     this._rebuiltThisTick = false;
 
-    /** Skip redundant coverage signatures after region mask rebuilding. */
-
     /**
      * `roundPixels = true` is required for consistent mask alignment, but the setting must not leak beyond the layer lifecycle.
      *

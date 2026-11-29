@@ -1,3 +1,5 @@
+import { isFullRenderTexture } from "./render-state.js";
+import { renderTexturePass } from "./render-texture-pass.js";
 import { logger } from "../logger.js";
 
 /** Composite prepared surface alpha with the existing occlusion fragment shader. */
@@ -9,29 +11,6 @@ export class SurfaceCoveragePass {
     this.geometry = null;
     this.shader = null;
     this.failed = false;
-  }
-
-  /** @param {PIXI.RenderTexture} texture @returns {boolean} */
-  #isFullRenderTexture(texture) {
-    const base = texture?.baseTexture;
-    const frame = texture?.frame;
-    const orig = texture?.orig;
-    return (
-      !!texture &&
-      !texture.destroyed &&
-      texture.valid === true &&
-      !!base?.framebuffer &&
-      !base.destroyed &&
-      base.valid === true &&
-      !texture.trim &&
-      !texture.rotate &&
-      frame?.x === 0 &&
-      frame?.y === 0 &&
-      frame.width === base.width &&
-      frame.height === base.height &&
-      orig?.width === frame.width &&
-      orig?.height === frame.height
-    );
   }
 
   /** @returns {PIXI.Mesh} */
@@ -82,16 +61,17 @@ export class SurfaceCoveragePass {
    * @param {PIXI.RenderTexture} target
    * @param {object} uniforms
    * @param {number|null} filterResolution
+   * @param {boolean} [clear=false] Whether to clear the destination before drawing.
    * @returns {boolean}
    */
-  render(renderer, source, target, uniforms, filterResolution) {
+  render(renderer, source, target, uniforms, filterResolution, clear = false) {
     const occlusion = uniforms?.occlusionSampler;
     const resolution = filterResolution || target?.resolution;
     const unsupported =
       this.failed ||
       !renderer ||
-      !this.#isFullRenderTexture(source) ||
-      !this.#isFullRenderTexture(target) ||
+      !isFullRenderTexture(source) ||
+      !isFullRenderTexture(target) ||
       !occlusion?.valid ||
       occlusion.destroyed ||
       !occlusion.baseTexture?.valid ||
@@ -116,7 +96,7 @@ export class SurfaceCoveragePass {
       u.unoccludedAlpha = uniforms.unoccludedAlpha;
       u.occludedAlpha = uniforms.occludedAlpha;
       u.maskUvToScreenUv = uniforms.maskUvToScreenUv;
-      renderer.render(mesh, { renderTexture: target, clear: false, skipUpdateTransform: false });
+      renderTexturePass(renderer, mesh, { renderTexture: target, clear, skipUpdateTransform: false });
 
       return true;
     } catch (err) {

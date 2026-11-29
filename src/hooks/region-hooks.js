@@ -6,6 +6,7 @@
  * @module hooks/region-hooks
  */
 
+import { addRegionBehaviorFieldTooltips, addRegionBehaviorRowTooltips } from "../common/region-effect-controls.js";
 import { packageId } from "../constants.js";
 import { logger } from "../logger.js";
 import {
@@ -364,6 +365,8 @@ function updateRestrictedRegionShapeConstraintsForView(scene, regions, restricti
  * @param {object} ctx - Shared hook context from {@link createHookContext}.
  */
 export function registerRegionHooks(ctx) {
+  Hooks.on("renderRegionConfig", addRegionBehaviorRowTooltips);
+  Hooks.on("renderRegionBehaviorConfig", addRegionBehaviorFieldTooltips);
   Hooks.on(`${packageId}.switchParticleEffect`, onSwitchParticleEffects);
   Hooks.on(`${packageId}.updateParticleEffects`, onUpdateParticleEffects);
 
@@ -531,7 +534,8 @@ export function registerRegionHooks(ctx) {
     }
   });
 
-  Hooks.on("updateRegionBehavior", (behaviorDoc) => {
+  Hooks.on("updateRegionBehavior", (behaviorDoc, changed, options) => {
+    if (options?.fxmasterRegionPaint && Object.keys(changed).every((key) => key === "_id" || key === "flags")) return;
     const type = behaviorDoc?.type;
     const regionDoc = behaviorDoc?.parent;
     if (!type || regionDoc?.parent !== canvas.scene) return;

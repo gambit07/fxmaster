@@ -5,6 +5,7 @@
  */
 
 import { packageId } from "../constants.js";
+import { setTooltipDirection } from "../common/tooltips.js";
 import { logger } from "../logger.js";
 import { fxmDocumentId } from "../utils.js";
 
@@ -23,31 +24,15 @@ const TILE_RESTRICTION_FLAGS = Object.freeze([
 
 const pendingTileRestrictionSaves = new Map();
 
-/**
- * Normalize ApplicationV2/jQuery render hook HTML into an HTMLElement.
- * @param {HTMLElement|JQuery|object|null|undefined} html
- * @param {Application|null|undefined} app
- * @returns {HTMLElement|null}
- */
+/** Return the rendered Tile configuration element. */
 function getRenderRoot(html, app) {
-  return html?.querySelector
-    ? html
-    : html?.[0]?.querySelector
-    ? html[0]
-    : app?.element?.querySelector
-    ? app.element
-    : app?.element?.[0]?.querySelector
-    ? app.element[0]
-    : null;
+  const root = html ?? app?.element;
+  return typeof root?.querySelector === "function" ? root : null;
 }
 
-/**
- * Resolve the TileDocument behind a tile config application.
- * @param {Application|null|undefined} app
- * @returns {TileDocument|null}
- */
+/** Return the Tile document edited by the configuration sheet. */
 function getTileDocument(app) {
-  return app?.document ?? app?.object?.document ?? app?.object ?? null;
+  return app?.document ?? null;
 }
 
 /**
@@ -294,7 +279,7 @@ function injectTileRestrictionControls(app, html) {
   const doc = getTileDocument(app);
   const wrapper = document.createElement("div");
   wrapper.className = "fxmaster-tile-restriction-controls";
-  wrapper.dataset.tooltipDirection = game.settings?.get?.(packageId, "tooltipDirection") ?? "UP";
+  setTooltipDirection(wrapper);
 
   for (const cfg of TILE_RESTRICTION_FLAGS) wrapper.appendChild(buildRestrictionRow(doc, cfg));
   anchor.insertAdjacentElement("afterend", wrapper);

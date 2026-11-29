@@ -1,3 +1,4 @@
+import { FXMasterProgramFilter } from "../../filter-effects/effect-program.js";
 import { FXMasterParticleEffect, fxmDeltaSeconds, fxmForEachEmitterParticle, fxmGetParticleAge } from "../effect.js";
 import { DefaultRectangleSpawnMixin } from "../mixins/default-rectangle-spawn.js";
 import { geometricDirectionToScreenDegrees } from "../../utils.js";
@@ -5,6 +6,18 @@ import { logger } from "../../logger.js";
 
 const LEAF_TWO_PI = Math.PI * 2;
 const hideLeafDirectionalControls = ({ get }) => get("orbit") === true || get("topDown") === true;
+
+/** Preserve native spawn rotation and RNG while omitting zero-speed rotation updates. */
+class LeafSpawnRotationBehavior extends PIXI.particles.behaviors.RotationBehavior {
+  static type = "fxmasterLeafSpawnRotation";
+
+  constructor(config) {
+    super(config);
+    if (this.minSpeed === 0 && this.maxSpeed === 0 && this.accel === 0) this.updateParticle = null;
+  }
+}
+
+PIXI.particles.Emitter.registerBehavior(LeafSpawnRotationBehavior);
 
 const LEAF_EDGE_FRAGMENT_SHADER = `
 varying vec2 vTextureCoord;
@@ -633,7 +646,7 @@ export class AutumnLeavesParticleEffect extends DefaultRectangleSpawnMixin(FXMas
 
     if (!this._fxmLeafEdgeFilter || this._fxmLeafEdgeFilter.destroyed) {
       try {
-        this._fxmLeafEdgeFilter = new PIXI.Filter(undefined, LEAF_EDGE_FRAGMENT_SHADER, {
+        this._fxmLeafEdgeFilter = new FXMasterProgramFilter(undefined, LEAF_EDGE_FRAGMENT_SHADER, {
           uEdgeStrength: strength,
           uEdgeWidth: width,
         });
@@ -686,6 +699,19 @@ export class AutumnLeavesParticleEffect extends DefaultRectangleSpawnMixin(FXMas
 
   /** @override */
   createEmitter(config) {
+    if (config._fxmLeafMotion) {
+      for (const behavior of config.behaviors) {
+        const rotation = behavior.config;
+        if (
+          behavior.type === "rotation" &&
+          rotation.minSpeed === 0 &&
+          rotation.maxSpeed === 0 &&
+          rotation.accel === 0
+        ) {
+          behavior.type = LeafSpawnRotationBehavior.type;
+        }
+      }
+    }
     const emitter = super.createEmitter(config);
     this._fxmApplyLeafEdgeFilter(config);
     return emitter;
@@ -732,7 +758,7 @@ export class AutumnLeavesParticleEffect extends DefaultRectangleSpawnMixin(FXMas
         particle.skew.y = Number(state.baseSkewY) || 0;
       }
 
-      if (Number.isFinite(state.baseTint)) particle.tint = state.baseTint;
+      if (Number.isFinite(state.baseTint) && particle.tint !== state.baseTint) particle.tint = state.baseTint;
       if (Number.isFinite(state.travelRotation)) particle.rotation = state.travelRotation;
     };
 
@@ -772,7 +798,7 @@ export class AutumnLeavesParticleEffect extends DefaultRectangleSpawnMixin(FXMas
     if (wasAuto) emitter.autoUpdate = false;
 
     emitter.update = (delta) => {
-      const dt = Math.min(0.08, Math.max(0, fxmDeltaSeconds(delta)));
+      const dt = Math.min(0.08, Math.max(0, fxmDeltaSeconds(delta, emitter)));
       elapsed += dt;
 
       fxmForEachEmitterParticle(emitter, (particle) => {
@@ -874,11 +900,13 @@ export class AutumnLeavesParticleEffect extends DefaultRectangleSpawnMixin(FXMas
           particle.skew.y = state.baseSkewY + rippleCrossWave * rippleAmount * 0.1;
         }
 
-        const nativeTint = Number(particle.tint);
+        const currentTint = particle.tint;
+        const nativeTint = Number(currentTint);
         if (Number.isFinite(nativeTint)) state.baseTint = nativeTint & 0xffffff;
         const rippleLight = rippleWave * 0.7 + rippleCrossWave * 0.3;
         const brightness = 1 + rippleLight * rippleAmount * 0.11 - rippleFold * rippleAmount * 0.045;
-        particle.tint = leafTintBrightness(state.baseTint, brightness);
+        const tint = leafTintBrightness(state.baseTint, brightness);
+        if (currentTint !== tint) particle.tint = tint;
 
         const rippleRotation = rippleWave * rippleAmount * 0.035;
         particle.rotation = state.visualBase + state.spinAngle + rippleRotation;

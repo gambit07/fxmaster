@@ -6,6 +6,7 @@
  * @module hooks/token-hooks
  */
 
+import { invalidateEffectStackCache } from "../common/effect-stack.js";
 import { isEnabled } from "../settings.js";
 
 /**
@@ -58,18 +59,21 @@ export function registerTokenHooks(ctx) {
 
   Hooks.on("createTile", (tileDoc) => {
     if (tileDoc?.parent !== canvas.scene) return;
+    invalidateEffectStackCache();
     if (!isEnabled()) return;
     requestTokenMaskRefreshIfNeeded();
   });
 
   Hooks.on("updateTile", (tileDoc) => {
     if (tileDoc?.parent !== canvas.scene) return;
+    invalidateEffectStackCache();
     if (!isEnabled()) return;
     requestTokenMaskRefreshIfNeeded();
   });
 
   Hooks.on("deleteTile", (tileDoc) => {
     if (tileDoc?.parent !== canvas.scene) return;
+    invalidateEffectStackCache();
     if (!isEnabled()) return;
     requestTokenMaskRefreshIfNeeded();
   });

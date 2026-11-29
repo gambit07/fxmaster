@@ -70,20 +70,7 @@ export function compositeGridInFxStack() {
   return cachedFlag("compositeGridInFxStack");
 }
 
-/**
- * Return whether FXMaster compositor output should render above Foundry visibility and fog.
- *
- * @returns {boolean}
- */
-export function displayEffectsOverVision() {
-  return cachedFlag("displayEffectsOverVision");
-}
-
-/**
- * Return whether token movement grid-space highlights should be hidden.
- *
- * @returns {boolean}
- */
-export function disableGridMovementHighlighting() {
-  return cachedFlag("disableGridMovementHighlighting");
+/** Return whether native fog participates in the ordered FX stack. */
+export function includeFoundryFogInFxStack() {
+  return cachedFlag("includeFoundryFogInFxStack");
 }

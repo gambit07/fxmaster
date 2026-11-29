@@ -12,6 +12,10 @@ export function wireRangeInputBehavior(root, { onInput, onSync } = {}) {
   const win = root.ownerDocument?.defaultView ?? globalThis.window;
   const ac = new win.AbortController();
   const isFocusedSlider = (slider) => slider?.ownerDocument?.activeElement === slider || slider?.matches?.(":focus");
+  const markStoredRangeEdited = (target) => {
+    const control = target?.closest?.("[data-fxm-stored-range]");
+    if (control) control.dataset.fxmRangeEdited = "true";
+  };
   const clampToStep = (slider, rawValue) => {
     const min = Number.parseFloat(slider.min);
     const max = Number.parseFloat(slider.max);
@@ -131,6 +135,7 @@ export function wireRangeInputBehavior(root, { onInput, onSync } = {}) {
   root.addEventListener(
     "input",
     (event) => {
+      markStoredRangeEdited(event.target);
       const slider = event.target?.closest?.('input[type="range"]');
       if (!slider || !root.contains(slider)) return;
       syncSlider(slider, event);
@@ -141,6 +146,7 @@ export function wireRangeInputBehavior(root, { onInput, onSync } = {}) {
   root.addEventListener(
     "change",
     (event) => {
+      markStoredRangeEdited(event.target);
       const slider = event.target?.closest?.('input[type="range"]');
       if (!slider || !root.contains(slider)) return;
       onSync?.(slider);

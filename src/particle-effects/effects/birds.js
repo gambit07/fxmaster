@@ -1,3 +1,4 @@
+import { createOrbitParameters, createDirectionalMovementParameters } from "../parameter-builders.js";
 import { FXMasterParticleEffect } from "../effect.js";
 
 /**
@@ -29,46 +30,9 @@ export class BirdsParticleEffect extends FXMasterParticleEffect {
       belowTiles: p.belowTiles,
       soundFxEnabled: p.soundFxEnabled,
       tint: p.tint,
-      orbit: { label: "FXMASTER.Params.Orbit", type: "checkbox", value: false },
-      orbitDistance: {
-        label: "FXMASTER.Params.OrbitDistance",
-        type: "range",
-        min: 0,
-        value: 0.5,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { orbit: true },
-      },
+      ...createOrbitParameters(),
       ...this.shadowParameters,
-      directionalMovement: {
-        label: "FXMASTER.Params.DirectionalMovement",
-        type: "checkbox",
-        value: false,
-        hideWhen: { orbit: true },
-      },
-      direction: { ...p.direction, showWhen: { directionalMovement: true }, hideWhen: { orbit: true } },
-      spread: {
-        label: "FXMASTER.Params.Spread",
-        type: "range",
-        min: 0,
-        value: 0,
-        max: 20,
-        step: 1,
-        decimals: 0,
-        showWhen: { directionalMovement: true },
-        hideWhen: { orbit: true },
-      },
-      lateralMovement: {
-        label: "FXMASTER.Params.LateralMovement",
-        type: "range",
-        min: 0,
-        value: 0,
-        max: 1,
-        step: 0.05,
-        decimals: 2,
-        hideWhen: { orbit: true },
-      },
+      ...createDirectionalMovementParameters(p),
       scale: p.scale,
       speed: p.speed,
       lifetime: p.lifetime,

@@ -36,7 +36,7 @@ export class FxMasterInfo extends FXMasterBaseFormV2 {
    * @returns {Promise<FxMasterInfo>|FxMasterInfo}
    */
   static show() {
-    const element = this.#instance?.element?.[0] ?? this.#instance?.element ?? null;
+    const element = this.#instance?.element ?? null;
     if (element?.isConnected) {
       this.#instance.bringToFront?.();
       return this.#instance;
@@ -184,7 +184,7 @@ export class FxMasterInfo extends FXMasterBaseFormV2 {
   async _onRender(...args) {
     await super._onRender(...args);
 
-    const element = this.element?.[0] ?? this.element ?? null;
+    const element = this.element ?? null;
     if (!element) return;
 
     this.#listenerAbort?.abort?.();
@@ -216,7 +216,7 @@ export class FxMasterInfo extends FXMasterBaseFormV2 {
    * @returns {void}
    */
   #onClick(event) {
-    const element = this.element?.[0] ?? this.element ?? null;
+    const element = this.element ?? null;
 
     const preview = event.target?.closest?.("[data-fxmaster-preview]");
     if (preview && element?.contains?.(preview)) {
@@ -373,7 +373,7 @@ export class FxMasterInfo extends FXMasterBaseFormV2 {
    */
   async #openPreviewPopout(preview, src) {
     const title = preview.dataset.fxmasterPreviewLabel || game.i18n.localize("FXMASTER.Info.Title");
-    const ImagePopoutClass = globalThis.foundry?.applications?.apps?.ImagePopout ?? globalThis.ImagePopout;
+    const ImagePopoutClass = foundry.applications.apps.ImagePopout;
     if (!ImagePopoutClass) {
       ui.notifications?.warn?.(game.i18n.localize("FXMASTER.Info.Errors.ImagePopoutUnavailable"));
       return;
@@ -458,29 +458,21 @@ export class FxMasterInfo extends FXMasterBaseFormV2 {
   }
 
   /**
-   * Create an ImagePopout using the v13 ApplicationV2 signature, with a legacy fallback.
+   * Create a media popout with the native application configuration.
    *
    * @param {Function} ImagePopoutClass
    * @param {{src: string, title: string}} options
    * @returns {object}
    */
   #createImagePopout(ImagePopoutClass, { src, title }) {
-    try {
-      return new ImagePopoutClass({
-        src,
-        caption: title,
-        window: {
-          title,
-          resizable: true,
-        },
-      });
-    } catch (err) {
-      return new ImagePopoutClass(src, {
+    return new ImagePopoutClass({
+      src,
+      caption: title,
+      window: {
         title,
-        caption: title,
         resizable: true,
-      });
-    }
+      },
+    });
   }
 
   /**
@@ -491,7 +483,7 @@ export class FxMasterInfo extends FXMasterBaseFormV2 {
    * @returns {void}
    */
   #enableImagePopoutControls(popout, preview) {
-    const element = popout?.element?.[0] ?? popout?.element ?? null;
+    const element = popout?.element ?? null;
     element?.classList?.add?.("fxmaster-info-media-popout");
     element?.style?.setProperty?.(
       "--fxmaster-info-preview-max-width",

@@ -205,10 +205,11 @@ export class SnowstormParticleEffect extends FXMasterParticleEffect {
         tooltip: "FXMASTER.ParamTooltips.BackgroundDriftStrength",
       },
       backgroundDriftScale: {
+        displayInGridSpaces: true,
         label: "FXMASTER.Params.BackgroundDriftScale",
         type: "range",
         min: 0.05,
-        value: 0.1,
+        value: 6,
         max: 12,
         step: 0.05,
         decimals: 2,

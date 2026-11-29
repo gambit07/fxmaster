@@ -259,7 +259,7 @@ export function installRegionBoundaryAvoidance(effect, region, options = {}) {
     emitter.update = (delta) => {
       const boundary = getBoundary(region);
       if (!boundary.edges.length) return originalUpdate(delta);
-      const dt = Math.min(0.05, Math.max(0.001, fxmDeltaSeconds(delta)));
+      const dt = Math.min(0.05, Math.max(0.001, fxmDeltaSeconds(delta, emitter)));
       const marginFor = (particle) => Math.max(2, Math.hypot(particle.width || 0, particle.height || 0) * 0.35);
       fxmForEachEmitterParticle(emitter, (particle) => {
         const age = fxmGetParticleAge(particle);
