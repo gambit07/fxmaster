@@ -5,3 +5,4 @@ Welcome to FXMaster v8.5! Many additional performance tweaks in this build as we
 - Improved Manage Layers window level visibility. The top column labels now freeze while scrolling so header information stays visible
 - Enhanced Manage Layers rows, allowing hover to highlight the area effected by a given layer component
 - Resolved effect backgrounds anchoring in certain scenarios could disconnect from the viewport
+- Removed FXMaster setting that would hide gridded token movement highlighting. People reported warnings via libwrapper and I didn't want to add a libwrapper dependency just to prevent those, so it's gone

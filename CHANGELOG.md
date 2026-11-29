@@ -1,14 +1,5 @@
 # Changelog
 
-## [v8.5.0] - 2026-11-29
-Welcome to FXMaster v8.5! Many additional performance tweaks in this build as well as some functional cleanup and big improvements for window styling. New Layers functionality has been added!
-- Added Restricts Weather, Restricts Particles, and Restricts Filters tiles to FXMaster's Manage Layers stack, allowing those components to be ordered against other FXMaster components.
-- Added new setting 'Include Foundry Fog in FX Stack'. This replaces the previous universal setting 'Display effects above fog/vision', allowing more granular control where Fog can be ordered against other FXMaster components instead of having all effects play above Fog while enabled
-- Updated Particle Effects and Filter Effects Regions window layout entirely to better match the management apps window layout! Regions now closely resemble the regular FXMaster scene management windows. This should be much more visually pleasing and feel cleaner organizationally. It will also allow displaying specific effects parameters without actually turning them on which was not possible previously
-- Improved Manage Layers window level visibility. The top column labels now freeze while scrolling so header information stays visible
-- Enhanced Manage Layers rows, allowing hover to highlight the area effected by a given layer component
-- Resolved effect backgrounds anchoring in certain scenarios could disconnect from the viewport
-
 ## [v8.4.2] - 2026-10-20
 - Added localizations for the October Halloween FXMaster+ release, Living Shadows
 
