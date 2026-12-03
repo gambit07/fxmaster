@@ -17,6 +17,7 @@
       "ParticleEffectsManagementTitle": "Gerenciamento de Efeitos de Partículas",
       "FilterEffectsManagementTitle": "Gerenciamento de Efeitos de Filtro",
       "EnableEffects": "Habilitar Efeitos",
+      "EnableEffectsHint": "Exibe os efeitos do FXMaster neste cliente.",
       "DisableAll": "Desabilitar Efeitos para Todos",
       "DisableAllHint": "Ativar esta opção desabilita os efeitos para todos os usuários e tem prioridade sobre a opção de habilitar. É uma medida de segurança quando migrações falham. Normalmente você não precisa alterá-la. Após a mudança, é necessário recarregar manualmente.",
       "ClearParticleAndFilterEffectsTitle": "Excluir Efeitos",
@@ -55,6 +56,16 @@
       "ApiEffectEditorTitle": "Editar Efeito da API",
       "ApiEffectMissing": "Este efeito da API não existe mais nesta Cena.",
       "Unknown": "Desconhecido"
+    },
+    "Compass": {
+      "E": "L",
+      "NE": "NE",
+      "N": "N",
+      "NW": "NO",
+      "W": "O",
+      "SW": "SO",
+      "S": "S",
+      "SE": "SE"
     },
     "Params": {
       "RegionBoundaryAvoidance": "Desvio dos Limites da Região",
@@ -553,9 +564,35 @@
       "FireworksDragonTravel": "Distância do Voo",
       "FireworksDragonSpeed": "Velocidade do Voo",
       "FireworksDragonWingbeat": "Frequência do Bater de Asas",
-      "FireworksDragonDetail": "Detalhe das Faíscas do Dragão"
+      "FireworksDragonDetail": "Detalhe das Faíscas do Dragão",
+      "BobStationaryTokens": "Ondulações de Tokens Estacionários",
+      "WaterPathPainting": "Pintura de Trajetos",
+      "Electricity": {
+        "Span": "Espaçamento entre Canais (Espaços da Grade)",
+        "Thickness": "Espessura dos Filamentos",
+        "Branching": "Filamentos Laterais",
+        "PersistentArc": "Corrente Persistente",
+        "ForkSparks": "Faíscas de Contato",
+        "SparkSpeed": "Velocidade das Faíscas de Contato",
+        "Restrikes": "Pulsos Secundários",
+        "SurfaceResponse": "Resposta da Superfície",
+        "MovingPulses": "Pulsos em Movimento",
+        "PulseCount": "Quantidade de Pulsos",
+        "RandomizePulses": "Aleatorizar Pulsos",
+        "MinimumPulses": "Pulsos Mínimos",
+        "ReversePulses": "Inverter Direção dos Pulsos",
+        "JaggedMotion": "Movimento Irregular",
+        "LineSpeed": "Velocidade de Movimento da Linha",
+        "FilamentSpeed": "Velocidade dos Filamentos Laterais",
+        "FlickerSpeed": "Velocidade de Cintilação",
+        "PulseSpeed": "Velocidade de Propagação dos Pulsos",
+        "PulseLength": "Comprimento dos Pulsos"
+      }
     },
     "ParamTooltips": {
+      "WaterFlowPaint": "Arraste na direção do fluxo. Pressione Escape para finalizar.",
+      "WaterFlowErase": "Passe o pincel sobre o fluxo pintado para restaurar a correnteza automática nessa área.",
+      "WaterFlowClear": "Remove todo o fluxo pintado deste comportamento de Água e restaura o trajeto automático da região.",
       "RegionBoundaryAvoidance": "Afasta os animais dos limites e dos buracos da Região. Disponível quando Órbita estiver desativada.",
       "Saturation": "Intensidade da cor. 0 = tons de cinza; 1 = original; >1 = supersaturado.",
       "Gamma": "Curva de tons médios. Valores mais baixos clareiam os tons médios; valores mais altos escurecem os tons médios.",
@@ -967,7 +1004,38 @@
       "FireworksBrightness": "Intensidade dos núcleos e do brilho das faíscas. Valores mais altos tornam as faíscas sobrepostas e a névoa mais brilhantes, enquanto zero oculta o efeito.",
       "FireworksDragonDirection": "Orientação da trajetória de voo em loop. O dragão gira para acompanhar cada curva. Com a Distância de Voo em zero, define a direção para a qual o dragão pairando fica voltado.",
       "FireworksDragonTravel": "Quantidade da área disponível coberta pela trajetória de voo em loop. Valores mais altos criam voltas mais amplas e zero mantém a posição, exceto pelo movimento do corpo e pela deriva do vento.",
-      "FireworksDragonWingbeat": "Velocidade do bater de asas. Zero mantém as asas imóveis."
+      "FireworksDragonWingbeat": "Velocidade do bater de asas. Zero mantém as asas imóveis.",
+      "WaterScale": "Controla a densidade dos detalhes da água e o espaçamento entre as ondas. Valores mais altos produzem detalhes mais próximos entre si e valores mais baixos produzem detalhes mais amplos.",
+      "WaterTokenTrails": "Tokens visíveis criam ondulações que deslocam a água conforme se movem. Teleportes e tokens ocultos não criam rastros.",
+      "WaterBobStationaryTokens": "Tokens estacionários balançam suavemente enquanto ondulações de tamanhos variados se espalham a partir deles. As ondulações começam após um breve período de inatividade e desaparecem gradualmente quando o token se move.",
+      "WaterTokenElevation": "Distância máxima acima ou abaixo da superfície do Andar atual em que o efeito de Água da Cena reage aos tokens. O efeito de Água da Região utiliza o volume da Região.",
+      "WaterPathPainting": "Pinte na direção em que a água deve fluir. As setas indicam a correnteza pintada. Apague para restaurar o fluxo automático da região.",
+      "Electricity": {
+        "Span": "Define a distância entre os condutores na grade automática, medida em espaços da grade.",
+        "Paint": "Arraste para desenhar um condutor. Clique com o botão direito ou pressione Escape para finalizar.",
+        "Manual": "Cada trajeto pintado mantém suas próprias configurações. Alternar para o modo automático preserva os trajetos.",
+        "Brush": "Define a largura disponível para a corrente pintada e o tamanho da borracha, em espaços da grade.",
+        "Density": "Aumenta o brilho dos condutores secundários entre as linhas principais. Defina como 0 para desativar a grade.",
+        "Thickness": "Define a espessura do filamento luminoso no centro da corrente.",
+        "Branching": "Adiciona filamentos finos que se afastam da corrente e voltam a se unir a ela.",
+        "Speed": "Controla a velocidade com que a linha principal oscila e realiza movimentos irregulares. Defina como 0 para manter seu formato fixo.",
+        "PersistentArc": "Mantém o condutor energizado entre os pulsos.",
+        "ForkSparks": "Adiciona pequenas faíscas nos pontos de contato encontrados pela carga elétrica ao longo do trajeto.",
+        "SparkSpeed": "Controla a velocidade com que as faíscas são projetadas dos contatos energizados. Defina como 0 para interromper as faíscas.",
+        "Restrikes": "Adiciona um pulso menor atrás de cada descarga principal.",
+        "Flicker": "Define a intensidade do escurecimento de seções individuais da grade ou de traçados pintados inteiros. Cada um cintila de forma independente.",
+        "SurfaceResponse": "Faz com que as bordas e texturas próximas da arte do mapa recebam o brilho da carga elétrica conforme ela passa. Valores mais altos fazem com que as bordas e texturas próximas ao feixe recebam mais luz.",
+        "MovingPulses": "Alterna entre pulsos em movimento e corrente contínua.",
+        "PulseCount": "Define a quantidade de pulsos principais por traçado pintado. Quando a aleatorização está ativada, este valor representa a quantidade máxima.",
+        "RandomizePulses": "Varia o espaçamento e a temporização dos pulsos. Pulsos adicionais podem aparecer ou desaparecer gradualmente ao passarem pelo início do traçado.",
+        "MinimumPulses": "Define a quantidade mínima de pulsos principais por traçado durante a aleatorização, limitada ao valor de Quantidade de Pulsos.",
+        "ReversePulses": "Inverte a direção de propagação na grade. Em um feixe pintado, os pulsos se propagam de volta em direção ao início do traçado.",
+        "JaggedMotion": "Define a intensidade com que o feixe assume formas angulares abruptas durante breves surtos irregulares. Com o valor 0, ele oscila suavemente.",
+        "FilamentSpeed": "Controla a velocidade com que os filamentos finos nas laterais se movem. Defina como 0 para mantê-los imóveis.",
+        "FlickerSpeed": "Define a frequência com que as seções da grade ou os traçados pintados cintilam. Defina como 0 para manter seu brilho constante.",
+        "PulseSpeed": "Controla a velocidade com que os pulsos se propagam ao longo do condutor. Defina como 0 para mantê-los imóveis.",
+        "PulseLength": "Define o comprimento do rastro luminoso atrás de cada pulso."
+      }
     },
     "Particles": {
       "Groups": {
@@ -1013,6 +1081,7 @@
         "EmbersWeatherEffectsConfig": "Brasas (FXMaster)",
         "FireWeatherEffectsConfig": "Fogo (FXMaster)",
         "FirefliesWeatherEffectsConfig": "Vagalumes (FXMaster)",
+        "FireworksWeatherEffectsConfig": "Fogos de Artifício (FXMaster)",
         "FishWeatherEffectsConfig": "Peixe (FXMaster)",
         "FogWeatherEffectsConfig": "Névoa (FXMaster)",
         "GhostsWeatherEffectsConfig": "Fantasmas (FXMaster)",
@@ -1105,7 +1174,8 @@
       "ClearPlacedParticles": "Limpar",
       "ClearPlacedParticlesHint": "Remove todas as partículas posicionadas manualmente deste efeito na Cena atual.",
       "UndoPlacedParticle": "Desfazer",
-      "UndoPlacedParticleHint": "Remove a partícula posicionada mais recentemente deste efeito na Cena atual."
+      "UndoPlacedParticleHint": "Remove a partícula posicionada mais recentemente deste efeito na Cena atual.",
+      "DirectionalBehaviorName": "{name} (Direcional)"
     },
     "Filters": {
       "Effects": {
@@ -1127,7 +1197,8 @@
         "Sunlight": "Luz do Sol",
         "Underwater": "Subaquático",
         "Water": "Água",
-        "Wind": "Vento"
+        "Wind": "Vento",
+        "Electricity": "Eletricidade"
       },
       "LivingShadows": {
         "ShaderLoadFailed": "O shader das Sombras Vivas não pôde ser carregado ({status}).",
@@ -1153,6 +1224,7 @@
       "WindPaintCleared": "Pintura limpa.",
       "WindPaintSaveFailed": "Não foi possível salvar a máscara de pintura.",
       "WaterOptions": {
+        "PreparingShader": "Preparando os gráficos de Água de acordo com as configurações de Água deste mundo. O Foundry ficará temporariamente pausado durante o carregamento. Mantenha esta janela aberta.",
         "Title": "Opções de Água",
         "Name": "Opções de Água",
         "Configure": "Configurar",
@@ -1164,7 +1236,8 @@
           "FollowRegionPathHint": "Permite que a água corrente acompanhe as curvas, ilhas e ramificações da Região. Custo alto de compilação inicial do shader.",
           "CausticsHint": "Permite iluminação cáustica nos efeitos de Água. Custo médio-alto de compilação inicial do shader.",
           "WavesHint": "Permite movimentos ondulatórios nos efeitos de Água. Custo médio de compilação inicial do shader.",
-          "VortexHint": "Permite movimentos de redemoinho nos efeitos de Água. Custo baixo de compilação inicial do shader."
+          "VortexHint": "Permite movimentos de redemoinho nos efeitos de Água. Custo baixo de compilação inicial do shader.",
+          "TokenTrailsHint": "Permite rastros na água deixados por tokens em movimento e ondulações ao redor de tokens estacionários. Custo alto de compilação inicial do shader."
         }
       }
     },
@@ -1185,7 +1258,15 @@
         "AlwaysVisibleForGM": "Sempre Visível para o Mestre"
       },
       "BehaviorHints": {
-        "SuppressSceneSoundsRegionBehaviorHint": "Suprime os tipos de regras de Efeitos Sonoros selecionados do FXMaster, aplicados ao nível da cena, para ouvintes dentro desta Região."
+        "SuppressSceneSoundsRegionBehaviorHint": "Suprime os tipos de regras de Efeitos Sonoros selecionados do FXMaster, aplicados ao nível da cena, para ouvintes dentro desta Região.",
+        "EffectParameters": "Exibe ou oculta as configurações de {effect}.",
+        "FilterEffects": "Aplica filtros dentro desta região.",
+        "ParticleEffects": "Reproduz efeitos de partículas dentro desta região.",
+        "SuppressSceneFilters": "Oculta os filtros da cena dentro desta região.",
+        "SuppressSceneParticles": "Oculta os efeitos de partículas da cena dentro desta região.",
+        "ElevationMode": "Escolha quais tokens controlados determinam a visibilidade na elevação da região.",
+        "ElevationTokens": "Insira os UUIDs dos tokens que determinam a visibilidade.",
+        "ElevationGM": "Mantém o efeito desta região visível para o Mestre, independentemente da elevação dos tokens."
       }
     },
     "SoundFX": {
@@ -1328,9 +1409,9 @@
       "RuleTypeEnvironmental": "Ambiental",
       "RuleTypeEnvironmentalHint": "Regras ambientais tocam enquanto os efeitos correspondentes de Cena, Visualizador ou Região permanecerem ativos.",
       "RuleTypeTokenMovement": "Movimento de Token",
-      "RuleTypeTokenMovementHint": "Reproduz sons pontuais emitidos por tokens em movimento. As regras específicas de efeitos têm prioridade sobre o Movimento de Token quando suas condições são atendidas.",
+      "RuleTypeTokenMovementHint": "Reproduz sons pontuais emitidos por tokens em movimento. As regras específicas de efeitos têm prioridade sobre o Movimento Geral de Tokens quando suas condições são atendidas.",
       "TokenMovementOptions": "Opções de Movimento de Token",
-      "TokenMovementHint": "Reproduz sons pontuais emitidos por tokens em movimento. O Movimento de Token não requer nenhum efeito e dá prioridade às regras específicas de efeitos quando suas condições são atendidas.",
+      "TokenMovementHint": "Reproduz sons pontuais emitidos por tokens em movimento. O Movimento Geral de Tokens não requer nenhum efeito e dá prioridade às regras específicas de efeitos quando suas condições são atendidas.",
       "TokenMovementDelay": "Intervalo de Movimento",
       "TokenMovementDelayHint": "Faixa de intervalo aleatório entre as ativações do som de movimento de cada token.",
       "TokenMovementDelayMin": "Mín",
@@ -1346,7 +1427,11 @@
       "TokenRadiusMuffled": "Abafado por Paredes",
       "TokenRadiusMuffledHint": "Quando habilitado, a oclusão de paredes e superfícies abafa os sons de movimento de token.",
       "UnitDistance": "unidades da cena",
-      "FileMissing": "Arquivo não encontrado"
+      "UnavailableChoice": "{sound} (indisponível)",
+      "RuleFilesUnavailable": "Nenhum arquivo de som está disponível para “{rule}”.",
+      "FileMissing": "Arquivo não encontrado",
+      "GeneralTokenMovement": "Movimento Geral de Tokens",
+      "GeneralTokenMovementHint": "Reproduz sons de movimento, a menos que uma regra de movimento específica de um efeito se aplique ao token."
     },
     "Layers": {
       "Title": "Gerenciar Camadas",
@@ -1373,7 +1458,14 @@
       "SuppressSceneFilters": "Suprimir Filtros da Cena",
       "SuppressWeather": "Suprimir Filtros e Partículas da Cena",
       "KindGrid": "Grade",
-      "FoundryGrid": "Grade do Foundry"
+      "FoundryGrid": "Grade do Foundry",
+      "FoundryFog": "Neblina do Foundry",
+      "SourceTile": "Tile",
+      "RestrictsFilters": "Restringe Filtros",
+      "RestrictsParticles": "Restringe Partículas",
+      "RestrictsFiltersAndParticles": "Restringe Filtros e Partículas",
+      "KindRestriction": "Restrição",
+      "Foreground": "Primeiro Plano"
     },
     "BlendModes": {
       "Normal": "Normal",
@@ -1399,6 +1491,7 @@
       "TooltipDirection": "Direção da Dica",
       "TooltipDirectionHint": "Escolha onde as dicas de parâmetros do FXMaster aparecem ao passar o cursor sobre os rótulos ou controles.",
       "TooltipDirectionChoices": {
+        "Automatic": "Automático",
         "Top": "Acima",
         "Bottom": "Abaixo",
         "Left": "Esquerda",
@@ -1412,7 +1505,9 @@
       "CompositeGridInFxStack": "Incluir Grade do Foundry na Pilha de Efeitos",
       "CompositeGridInFxStackHint": "Adiciona a Grade do Foundry ao Gerenciamento de Camadas, permitindo que os efeitos sejam posicionados acima ou abaixo dela. Os destaques da grade permanecem acima dos efeitos.",
       "PatreonSupportName": "Apoio no Patreon",
-      "PatreonSupportLabel": "Gambit's Lounge"
+      "PatreonSupportLabel": "Gambit's Lounge",
+      "IncludeFoundryFogInFxStack": "Incluir Neblina do Foundry na Pilha de Efeitos",
+      "IncludeFoundryFogInFxStackHint": "Adiciona a Neblina do Foundry ao Gerenciamento de Camadas. Os efeitos posicionados acima dessa camada podem aparecer sobre a neblina e os efeitos posicionados abaixo permanecem encobertos."
     },
     "Macro": {
       "Saved": "A macro '{name}' foi salva no diretório de macros.",
