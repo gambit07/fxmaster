@@ -1,5 +1,22 @@
 # Changelog
 
+## [v8.6.0] - 2026-12-22
+Welcome to FXMaster v8.6! New Wind filter in FXMaster! The Wind filter can interact with many other filters and particles, globally changing their direction when their Synchronized Direction parameter is turned on, Ex: Autumn Leaves can change direction automatically with the Wind effect. The Wind Painting parameter can be used to paint on the canvas for trees, bushes, flags, and more. Painting these areas will also cause them to move with the flow of the wind for realistic sway and distortion! Many app menu design tweaks to hopefully improve user experience and make things a bit more visually straightforward to find. Various updates to improve effect defaults
+- Added Orbit Direction to 19 particle effects, supporting Clockwise, Counterclockwise and Mixed movement. Corrected some facing and rotation issues while orbiting.
+- Updated Region Boundary Avoidance to be enabled by default for all eight animal and insect effects it applies to
+- Updated default directional spread values for birds, bats, crows, eagles and leaves
+- Improved Snowstorm's top-down visuals. Separated Sweeping Snow into it's own parameter block and no longer tied it to the Background parameter
+- Added visual grouping around parameters dependent on enabled toggles and controls to better group related parameters
+- Updated parameter ordering across effects for greater consistency and reduced visual clutter (hopefully)
+- Added a subtle dashed outline to focused range controls to make it more obvious which parameter, if any, is selected
+- Added a Disable FXMaster Controls Button Highlighting module setting, which will turn disable the FXMaster control button highlighting when a particle or filter scene effect is turned on
+- Improved consistency between Scene effect configuration and Region Behavior configuration
+- Removed the individual Above Darkness parameter from applicable effects. Above darkness functionality can be more granularly controlled via Manage Layers when the Include Foundry Darkness/Fog in FX Stack module setting is turned on.
+- Resolved Underwater displacement shifting across the map while panning
+- Updated Predator defaults to emphasize thermal imaging
+- Increased the default Lightning and Lightning Bolts period from five to eight seconds
+- Improved Region edge geometry handling and reuse across filters
+
 ## [v8.5.1] - 2026-11-29
 Welcome to FXMaster v8.5! Many additional performance tweaks in this build as well as some functional cleanup and big improvements for window styling. New Layers functionality has been added!
 - Added Restricts Weather, Restricts Particles, and Restricts Filters tiles to FXMaster's Manage Layers stack, allowing those components to be ordered against other FXMaster components.
