@@ -1,3 +1,4 @@
+import { createOrbitParameters } from "../parameter-builders.js";
 import { FXMasterParticleEffect } from "../effect.js";
 import { geometricDirectionToCanvasVector } from "../../utils.js";
 import { logger } from "../../logger.js";
@@ -27,20 +28,10 @@ export class CloudsParticleEffect extends FXMasterParticleEffect {
       belowTiles: p.belowTiles,
       soundFxEnabled: p.soundFxEnabled,
       tint: p.tint,
-      orbit: { label: "FXMASTER.Params.Orbit", type: "checkbox", value: false },
-      orbitDistance: {
-        label: "FXMASTER.Params.OrbitDistance",
-        type: "range",
-        min: 0,
-        value: 0.5,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { orbit: true },
-      },
+      ...createOrbitParameters(),
       scale: p.scale,
       direction: { ...p.direction, hideWhen: { orbit: true } },
-      synchronizedDirection: { ...this.synchronizedDirectionParameter, hideWhen: { orbit: true } },
+      synchronizedDirection: { ...this.synchronizedDirectionParameter, value: true, hideWhen: { orbit: true } },
       speed: p.speed,
       lifetime: p.lifetime,
       density: { ...p.density, min: 0.001, value: 0.03, max: 0.2, step: 0.001, decimals: 3 },
@@ -119,12 +110,16 @@ export class CloudsParticleEffect extends FXMasterParticleEffect {
     const minLifetime = averageDiagonalTime / offsetFactor / 2;
     const maxLifetime = averageDiagonalTime / offsetFactor;
 
-    const directionVector = orbit ? { x: 0, y: 0 } : geometricDirectionToCanvasVector(options.direction.value);
-
-    const spawnX = d.sceneRect.x - directionVector.x * d.sceneRect.width * offsetFactor - spawnPadding;
-    const spawnY = d.sceneRect.y - directionVector.y * d.sceneRect.height * offsetFactor - spawnPadding;
+    const heading = CONFIG.fxmaster.resolveSynchronizedDirection(options, options.direction.value);
+    const directionVector = orbit ? { x: 0, y: 0 } : geometricDirectionToCanvasVector(heading);
     const spawnW = Math.max(1, d.sceneRect.width + spawnPadding * 2);
     const spawnH = Math.max(1, d.sceneRect.height + spawnPadding * 2);
+    const data = { w: spawnW, h: spawnH };
+    config._fxmDirectionSpawn = (shape, dx, dy) => {
+      shape.x = d.sceneRect.x - dx * d.sceneRect.width * offsetFactor - spawnPadding;
+      shape.y = d.sceneRect.y - dy * d.sceneRect.height * offsetFactor - spawnPadding;
+    };
+    config._fxmDirectionSpawn(data, directionVector.x, directionVector.y);
     const sceneArea = Math.max(1, d.sceneRect.width * d.sceneRect.height);
     const spawnArea = Math.max(1, spawnW * spawnH);
     const areaRatio = spawnArea / sceneArea;
@@ -132,18 +127,7 @@ export class CloudsParticleEffect extends FXMasterParticleEffect {
     config.maxParticles = orbit ? maxParticles : Math.max(maxParticles, Math.round(maxParticles * areaRatio));
     config.frequency = (minLifetime + maxLifetime) / 2 / config.maxParticles;
     config.lifetime = { min: minLifetime, max: maxLifetime };
-    config.behaviors.push({
-      type: "spawnShape",
-      config: {
-        type: "rect",
-        data: {
-          x: spawnX,
-          y: spawnY,
-          w: spawnW,
-          h: spawnH,
-        },
-      },
-    });
+    config.behaviors.push({ type: "spawnShape", config: { type: "rect", data } });
 
     config._dropShadowEnabled = !!options.dropShadow?.value;
     config._dropShadowOnly = !!options.shadowOnly?.value;
@@ -190,12 +174,7 @@ export class CloudsParticleEffect extends FXMasterParticleEffect {
       logger.debug("FXMaster:", err);
     }
 
-    if (!config._dropShadowEnabled) return emitter;
-
-    const r = CONFIG.fxmaster.getParticleRenderer(this);
-    if (!r) return emitter;
-
-    this._fxmApplyDropShadowFilter(wrapper, emitter, config, { renderer: r, strictRenderer: true });
+    if (config._dropShadowEnabled) this._fxmApplyDropShadowFilter(wrapper, emitter, config);
     return emitter;
   }
 }

@@ -10,32 +10,19 @@ export function formatSecondsAsMinuteLabel(value) {
   const seconds = Number(value);
   if (!Number.isFinite(seconds)) return "";
   const minutes = Math.max(0, seconds) / 60;
-  const rounded = minutes >= 10 ? Math.round(minutes * 10) / 10 : Math.round(minutes * 10) / 10;
+  const rounded = Math.round(minutes * 10) / 10;
   const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1).replace(/\.0$/, "");
   return `${text}m`;
 }
 
-/**
- * Determine whether a parameter should expose compact minute labels.
- *
- * @param {string|null|undefined} parameterName
- * @param {Record<string, any>|null|undefined} parameterConfig
- * @returns {boolean}
- */
-export function isMinuteLabelParameter(parameterName, parameterConfig = null) {
-  if (parameterConfig?.labelOutput === "minutes") return true;
-  return MINUTE_LABEL_PARAMETER_PATTERN.test(String(parameterName ?? "").trim());
-}
-
-function isMinuteLabelInput(input) {
-  if (!input) return false;
-  if (String(input?.dataset?.fxmLabelOutput ?? "") === "minutes") return true;
-  const tag = String(input?.tagName ?? "").toLowerCase();
-  const type = String(input?.getAttribute?.("type") ?? input?.type ?? "").toLowerCase();
-  if (tag && !["input", "range-picker"].includes(tag)) return false;
-  if (type && type !== "range" && type !== "number") return false;
-  const name = String(input?.getAttribute?.("name") ?? input?.name ?? "").replace(/\[\]$/, "");
-  return MINUTE_LABEL_PARAMETER_PATTERN.test(name);
+/** Resolve compact units for effect controls and prefixed region field names. */
+export function parameterLabelOutput(parameterName, parameterConfig = null) {
+  if (parameterConfig?.displayDegreeMax) return "degrees";
+  const name = String(parameterName ?? "")
+    .trim()
+    .replace(/\[\]$/, "");
+  if (parameterConfig?.labelOutput === "minutes" || MINUTE_LABEL_PARAMETER_PATTERN.test(name)) return "minutes";
+  return "";
 }
 
 function findParameterLabel(input, root) {
@@ -66,36 +53,47 @@ function findParameterLabel(input, root) {
 /**
  * Format a rendered range value according to the control metadata.
  *
- * @param {HTMLInputElement|Element|null|undefined} input
+ * @param {string} format
  * @param {number|string|null|undefined} value
  * @returns {string}
  */
-export function formatRangeOutputValue(_input, value) {
-  return String(value ?? "");
+export function formatRangeOutputValue(format, value) {
+  return format === "degrees" ? `${value}°` : String(value ?? "");
 }
 
 /**
- * Update the compact label output for one duration control.
+ * Update the compact label output for one duration or angle control.
  *
  * @param {Element|null|undefined} input
  * @param {ParentNode|null|undefined} [root]
+ * @param {string} [sliderValue] Live slider value before the enclosing range picker commits a change.
  * @returns {string}
  */
-export function updateMinuteLabelOutput(input, root = input?.closest?.("form") ?? input?.ownerDocument ?? null) {
-  if (!isMinuteLabelInput(input)) return "";
+export function updateParameterLabelOutput(
+  input,
+  root = input?.closest?.("form") ?? input?.ownerDocument ?? null,
+  sliderValue,
+) {
+  if (!input?.matches?.('input[type="range"], input[type="number"], range-picker')) return "";
+  const format = input.dataset.fxmLabelOutput || parameterLabelOutput(input.getAttribute("name"));
+  if (!format) return "";
+  const value = sliderValue ?? input.value ?? input.getAttribute("value");
+  if (format === "degrees") {
+    const text = formatRangeOutputValue(format, value);
+    input.setAttribute("aria-valuetext", text);
+    return text;
+  }
   const label = findParameterLabel(input, root);
   if (!label) return "";
 
-  const value = input?.value ?? input?.getAttribute?.("value");
   const text = formatSecondsAsMinuteLabel(value);
   if (!text) return "";
 
-  input.dataset.fxmLabelOutput = "minutes";
-  let suffix = label.querySelector?.(":scope > .fxmaster-minute-label-output");
+  let suffix = label.querySelector?.(":scope > .fxmaster-param-label-output");
   if (!suffix) {
     suffix = input.ownerDocument?.createElement?.("span") ?? globalThis.document?.createElement?.("span") ?? null;
     if (!suffix) return text;
-    suffix.className = "fxmaster-minute-label-output";
+    suffix.className = "fxmaster-param-label-output";
     suffix.setAttribute("aria-hidden", "true");
     label.appendChild(suffix);
   }
@@ -104,36 +102,33 @@ export function updateMinuteLabelOutput(input, root = input?.closest?.("form") ?
 }
 
 /**
- * Initialize compact minute outputs beneath a root node.
+ * Initialize compact parameter labels beneath a root node.
  *
  * @param {ParentNode|null|undefined} root
  * @returns {void}
  */
-export function initializeMinuteLabelOutputs(root) {
+export function initializeParameterLabelOutputs(root) {
   if (!root?.querySelectorAll) return;
   for (const input of root.querySelectorAll('input[type="range"], input[type="number"], range-picker')) {
-    updateMinuteLabelOutput(input, root);
+    updateParameterLabelOutput(input, root);
   }
 }
 
 /**
- * Wire compact minute output updates for duration controls.
+ * Keep duration and angle labels in sync with control values.
  *
  * @param {HTMLElement|null|undefined} root
  * @param {{signal?: AbortSignal}} [options]
  * @returns {void}
  */
-export function wireMinuteLabelOutputs(root, { signal } = {}) {
+export function wireParameterLabelOutputs(root, { signal } = {}) {
   if (!root?.addEventListener) return;
-  initializeMinuteLabelOutputs(root);
+  initializeParameterLabelOutputs(root);
 
   const update = (event) => {
-    let target = event?.target;
-    if (!target?.matches?.('input[type="range"], input[type="number"], range-picker')) {
-      target = target?.closest?.("range-picker[name]") ?? null;
-    }
-    if (!target?.matches?.('input[type="range"], input[type="number"], range-picker')) return;
-    updateMinuteLabelOutput(target, root);
+    const target = event.target?.closest?.("range-picker[name]") ?? event.target;
+    const sliderValue = event.target?.matches?.('input[type="range"]') ? event.target.value : undefined;
+    updateParameterLabelOutput(target, root, sliderValue);
   };
 
   root.addEventListener("input", update, { capture: true, signal });

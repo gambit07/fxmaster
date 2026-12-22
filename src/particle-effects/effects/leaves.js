@@ -1,3 +1,4 @@
+import { createOrbitParameters } from "../parameter-builders.js";
 import { FXMasterProgramFilter } from "../../filter-effects/effect-program.js";
 import { FXMasterParticleEffect, fxmDeltaSeconds, fxmForEachEmitterParticle, fxmGetParticleAge } from "../effect.js";
 import { DefaultRectangleSpawnMixin } from "../mixins/default-rectangle-spawn.js";
@@ -138,17 +139,7 @@ export class AutumnLeavesParticleEffect extends DefaultRectangleSpawnMixin(FXMas
       soundFxEnabled: p.soundFxEnabled,
       tint: p.tint,
       topDown: { label: "FXMASTER.Params.TopDown", type: "checkbox", value: false, hideWhen: { orbit: true } },
-      orbit: { label: "FXMASTER.Params.Orbit", type: "checkbox", value: false, hideWhen: { topDown: true } },
-      orbitDistance: {
-        label: "FXMASTER.Params.OrbitDistance",
-        type: "range",
-        min: 0,
-        value: 0.5,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { orbit: true },
-      },
+      ...createOrbitParameters({ topDown: true }),
       directionalMovement: {
         label: "FXMASTER.Params.DirectionalMovement",
         type: "checkbox",
@@ -162,6 +153,7 @@ export class AutumnLeavesParticleEffect extends DefaultRectangleSpawnMixin(FXMas
       },
       synchronizedDirection: {
         ...this.synchronizedDirectionParameter,
+        value: true,
         showWhen: { directionalMovement: true },
         hideWhen: hideLeafDirectionalControls,
       },
@@ -169,11 +161,10 @@ export class AutumnLeavesParticleEffect extends DefaultRectangleSpawnMixin(FXMas
         label: "FXMASTER.Params.Spread",
         type: "range",
         min: 0,
-        value: 0,
+        value: 12,
         max: 20,
         step: 1,
         decimals: 0,
-        labelOutput: "minutes",
         showWhen: { directionalMovement: true },
         hideWhen: hideLeafDirectionalControls,
       },
@@ -606,29 +597,24 @@ export class AutumnLeavesParticleEffect extends DefaultRectangleSpawnMixin(FXMas
     }
 
     const fallbackDirection = leafNumber(options?.direction, this.constructor.defaultDirection ?? 0);
-    const direction =
-      CONFIG.fxmaster?.resolveSynchronizedDirection?.(options, fallbackDirection, options?.__fxmParticleContext) ??
-      fallbackDirection;
+    const direction = leafOptionValue(options.directionalMovement, false)
+      ? CONFIG.fxmaster.resolveSynchronizedDirection(options, fallbackDirection, options.__fxmParticleContext)
+      : fallbackDirection;
     const radians = (geometricDirectionToScreenDegrees(direction) * Math.PI) / 180;
-    const dx = Math.cos(radians);
-    const dy = Math.sin(radians);
-
-    if (Math.abs(dx) >= Math.abs(dy)) {
-      Object.assign(data, {
-        x: dx >= 0 ? x - band : x + width,
-        y: y - margin,
-        w: band,
-        h: height + margin * 2,
-      });
-      return;
-    }
-
-    Object.assign(data, {
-      x: x - margin,
-      y: dy >= 0 ? y - band : y + height,
-      w: width + margin * 2,
-      h: band,
-    });
+    config._fxmDirectionSpawn = (shape, dx, dy) => {
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        shape.x = dx >= 0 ? x - band : x + width;
+        shape.y = y - margin;
+        shape.w = band;
+        shape.h = height + margin * 2;
+      } else {
+        shape.x = x - margin;
+        shape.y = dy >= 0 ? y - band : y + height;
+        shape.w = width + margin * 2;
+        shape.h = band;
+      }
+    };
+    config._fxmDirectionSpawn(data, Math.cos(radians), Math.sin(radians));
   }
 
   /** Apply an edge-definition filter to airborne leaves. */

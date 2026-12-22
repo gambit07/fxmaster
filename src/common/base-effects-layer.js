@@ -1,17 +1,10 @@
-/**
- * FXMaster: Base Effects Layer
- *
- * Abstract base class for Particle and Filter effects layers. Provides:
- * - Shared {@link RTPool} management for render textures.
- * - A camera-tracking animation loop via {@link BaseEffectsLayer#_animate}.
- * - Common teardown logic for subclasses.
- *
- * @abstract
- * @extends {CONFIG.fxmaster.FullCanvasObjectMixinNS}
- */
 import { RTPool, snappedStageMatrix, cameraMatrixChanged, coalesceNextFrame } from "../utils.js";
 import { logger } from "../logger.js";
 
+/**
+ * Manage the render texture pool, camera tracking and teardown shared by particle and filter layers.
+ * @abstract
+ */
 export class BaseEffectsLayer extends CONFIG.fxmaster.FullCanvasObjectMixinNS(CONFIG.fxmaster.CanvasLayerNS) {
   constructor() {
     super();

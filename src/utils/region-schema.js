@@ -11,6 +11,8 @@ import { isPlainObject } from "./object.js";
 export function applyLegacyRangeTolerance(options, parameterConfig) {
   if (!isPlainObject(options)) return options;
   if (Number.isFinite(parameterConfig?.legacyMax)) options.max = Math.max(options.max, parameterConfig.legacyMax);
+  /** A one-degree edit can produce a stored fraction between hundredths. */
+  if (parameterConfig?.displayDegreeMax) delete options.step;
   if (!parameterConfig?.__fxmInternalRange) return options;
 
   const internal = parameterConfig.__fxmInternalRange;
@@ -85,7 +87,11 @@ export class NormalizedRegionNumberField extends foundry.data.fields.NumberField
  * @returns {foundry.data.fields.NumberField}
  */
 export function createRegionNumberField(options, parameterConfig = null) {
-  if (!parameterConfig?.__fxmInternalRange && parameterConfig?.legacyMax === undefined) {
+  if (
+    !parameterConfig?.__fxmInternalRange &&
+    !parameterConfig?.displayDegreeMax &&
+    parameterConfig?.legacyMax === undefined
+  ) {
     return new foundry.data.fields.NumberField(options);
   }
   return new NormalizedRegionNumberField(options, {}, parameterConfig);
@@ -207,11 +213,6 @@ export function createRegionEffectParameterSchema(type, parameters, pipeline) {
       });
       continue;
     } else if (cfg.type === "color") {
-      FieldClass = foundry.data.fields.ColorField;
-      Object.assign(opts, { initial: cfg.value.value });
-    }
-
-    if (cfg.type === "color") {
       schema[`${type}_${param}_apply`] = new foundry.data.fields.BooleanField({
         required: false,
         initial: Boolean(cfg.value?.apply),
@@ -269,7 +270,7 @@ export function createRegionEffectParameterSchema(type, parameters, pipeline) {
       schema[`${type}_${param}`] = new foundry.data.fields.StringField({
         required: false,
         nullable: true,
-        initial: "",
+        initial: String(cfg.value ?? ""),
         label: cfg.label,
         localize: true,
       });

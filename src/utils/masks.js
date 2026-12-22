@@ -2304,18 +2304,7 @@ function _formatTokenCoverageSignature(values) {
 function _tokenCoverageSignature(token, values) {
   const cacheable = token && (typeof token === "object" || typeof token === "function");
   const cached = cacheable ? _tokenCoverageSignatureCache.get(token) : null;
-  if (cached && cached.values.length === values.length) {
-    let matches = true;
-    for (let index = 0; index < values.length; index++) {
-      const value = values[index];
-      const previous = cached.values[index];
-      if (value !== previous && (value === value || previous === previous)) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) return cached.key;
-  }
+  if (_coverageComponentFieldsMatch(values, cached?.values)) return cached.key;
 
   const signature = _formatTokenCoverageSignature(values);
   const key = cached?.signature === signature ? cached.key : `token:${++_belowObjectCoverageSerial}`;
@@ -2341,7 +2330,7 @@ function _coverageComponentFieldsMatch(values, previous) {
   for (let index = 0; index < values.length; index++) {
     const value = values[index];
     const prior = previous[index];
-    if (value !== prior && (value === value || prior === prior)) return false;
+    if (value !== prior && !(Number.isNaN(value) && Number.isNaN(prior))) return false;
   }
   return true;
 }
@@ -2570,19 +2559,7 @@ function _formatTileCoverageSignature(values) {
 function _tileCoverageSignature(object, values) {
   const cacheable = object && (typeof object === "object" || typeof object === "function");
   const cached = cacheable ? _tileCoverageSignatureCache.get(object) : null;
-  if (cached && cached.values.length === values.length) {
-    let matches = true;
-    for (let index = 0; index < values.length; index++) {
-      const value = values[index];
-      const previous = cached.values[index];
-      /** NaNs and signed zeros retain identical serialized values. */
-      if (value !== previous && (value === value || previous === previous)) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) return cached.key;
-  }
+  if (_coverageComponentFieldsMatch(values, cached?.values)) return cached.key;
 
   const signature = _formatTileCoverageSignature(values);
   const key = cached?.signature === signature ? cached.key : `tile:${++_belowObjectCoverageSerial}`;
@@ -3537,6 +3514,24 @@ function getTileMaskCandidates(opts = {}) {
     if (!tileIsEligibleForMask(candidate)) return false;
     return !shouldInclude || !!shouldInclude(tile);
   });
+}
+
+/** Resolve active restriction surfaces once per world-space contact scan, including faded roofs. */
+export function getContactRestrictionMeshes(tileIds) {
+  if (!tileIds.size) return [];
+  const surfaces = [];
+  for (const candidate of getTileMaskCandidates({ includeOffscreen: true, tileIds })) {
+    const { tile, mesh } = candidate;
+    if (!mesh || mesh.destroyed || !mesh.texture?.valid || typeof mesh.containsCanvasPoint !== "function") continue;
+    if (!_tileCandidateIsActiveOnCanvas(candidate)) continue;
+    surfaces.push({
+      id: tile.document.id,
+      mesh,
+      elevation: mesh.elevation ?? tile.document.elevation,
+      threshold: Math.max(0.05, mesh.textureAlphaThreshold ?? 0),
+    });
+  }
+  return surfaces;
 }
 
 /**
@@ -5153,7 +5148,7 @@ export function composeMaskMinusTiles(baseRT, { outRT, mode = "suppression", res
  * This is a cheaper alternative to {@link composeMaskMinusTokens} because it avoids re-collecting and re-rendering token sprites for each cutout. The coverage texture is projected into the base mask coordinate space before subtraction. An explicit output retains separate storage even when coverage is temporarily unavailable.
  *
  * @param {PIXI.RenderTexture} baseRT
- * @param {PIXI.RenderTexture} tokensRT
+ * @param {PIXI.RenderTexture|PIXI.RenderTexture[]} coverageRTs
  * @param {{outRT?: PIXI.RenderTexture}} [opts]
  * @returns {PIXI.RenderTexture|null}
  */

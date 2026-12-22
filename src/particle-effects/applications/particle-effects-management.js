@@ -1,6 +1,6 @@
 import { FXMasterBaseFormV2 } from "../../base-form.js";
 import { packageId } from "../../constants.js";
-import { resetFlag, updateSceneControlHighlights } from "../../utils.js";
+import { resetFlag, updateSceneControlHighlights, waitForAnimationFrames } from "../../utils.js";
 import { logger } from "../../logger.js";
 import { getHiddenEffectsCount, openEffectsVisibilityManager } from "../../common/effects-visibility-manager.js";
 import { buildSceneEffectUid, promoteEffectStackUids } from "../../common/effect-stack.js";
@@ -250,7 +250,7 @@ export class ParticleEffectsManagement extends FXMasterBaseFormV2 {
 
     const pos = this._fxmIsDetachedHost() ? null : game.user.getFlag(packageId, "dialog-position-particleeffects");
     if (pos) {
-      await new Promise((r) => requestAnimationFrame(r));
+      await waitForAnimationFrames();
 
       const liveElement = this.element;
       if (!liveElement?.isConnected) return;
@@ -376,13 +376,6 @@ export class ParticleEffectsManagement extends FXMasterBaseFormV2 {
     const effectDef = CONFIG.fxmaster.particleEffects[type];
     if (!effectDef) return;
 
-    const parameterSection = control.closest(".fxmaster-particle-expand") ?? this.element;
-    const syncControl = parameterSection?.querySelector?.(`[name$="_synchronizedDirection"]`) ?? null;
-    const syncValue = syncControl?.type === "checkbox" ? syncControl.checked : syncControl?.value;
-    FXMasterBaseFormV2.refreshSynchronizedDirectionControls(parameterSection, effectDef, {
-      synchronizedDirection: syncValue,
-    });
-
     const scene = canvas.scene;
     if (!scene) return;
     const sceneId = scene.id ?? null;
@@ -396,17 +389,12 @@ export class ParticleEffectsManagement extends FXMasterBaseFormV2 {
       (event?.target && !!event.target.closest?.("multi-select"));
 
     if (isMultiSelect) {
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await waitForAnimationFrames(2);
     } else {
       await new Promise(requestAnimationFrame);
     }
 
     const options = FXMasterBaseFormV2.gatherFilterOptions(effectDef, this.element);
-    FXMasterBaseFormV2.refreshSynchronizedDirectionControls(
-      control.closest(".fxmaster-particle-expand"),
-      effectDef,
-      options,
-    );
 
     const writeOptions = async ({ sceneId, type, options, refresh = false }) => {
       try {

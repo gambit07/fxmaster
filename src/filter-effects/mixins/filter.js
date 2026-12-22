@@ -8,18 +8,6 @@ import {
 import { MAX_EDGES } from "../../constants.js";
 import { prepareFilterShaderSources } from "../shader-sources.js";
 
-export const FILTER_PRESENTATION_PASSES = Object.freeze({
-  NORMAL: "normal",
-  BELOW_DARKNESS: "belowDarkness",
-  ABOVE_DARKNESS: "aboveDarkness",
-});
-
-export const FILTER_PRESENTATION_PASS_VALUES = Object.freeze({
-  [FILTER_PRESENTATION_PASSES.NORMAL]: 0,
-  [FILTER_PRESENTATION_PASSES.BELOW_DARKNESS]: 1,
-  [FILTER_PRESENTATION_PASSES.ABOVE_DARKNESS]: 2,
-});
-
 const REGION_BOUND_OPTIONS = ["regionMinX", "regionMinY", "regionMaxX", "regionMaxY"];
 
 /** Adds filter option handling, viewport locking, masks, fades, and lifecycle helpers. */
@@ -100,42 +88,6 @@ export function FXMasterFilterEffectMixin(Base) {
     }
     static get neutral() {
       return {};
-    }
-
-    static get aboveDarknessPresentation() {
-      return null;
-    }
-
-    /**
-     * Prepare one presentation pass.
-     * @param {string} pass Presentation pass identifier.
-     * @returns {false|(() => void)|{cleanup?: () => void, skip?: boolean}} Cleanup state.
-     */
-    prepareFXMasterPresentationPass(pass) {
-      const descriptor = this.constructor?.aboveDarknessPresentation;
-      if (!descriptor || typeof descriptor !== "object") return false;
-
-      const uniformKey = String(descriptor.uniform ?? "").trim();
-      const uniforms = this.uniforms ?? null;
-      if (!uniformKey || !uniforms || !(uniformKey in uniforms)) return false;
-
-      const values =
-        descriptor.values && typeof descriptor.values === "object"
-          ? descriptor.values
-          : FILTER_PRESENTATION_PASS_VALUES;
-      const nextValue = values[pass];
-      if (!Number.isFinite(Number(nextValue))) return false;
-
-      const previousValue = uniforms[uniformKey];
-      uniforms[uniformKey] = Number(nextValue);
-
-      return () => {
-        try {
-          uniforms[uniformKey] = previousValue;
-        } catch (err) {
-          logger.debug("FXMaster:", err);
-        }
-      };
     }
 
     configure(options) {
@@ -344,6 +296,11 @@ export function FXMasterFilterEffectMixin(Base) {
       this.updateOutputFrame(filterSystem);
     }
 
+    /** Synchronize the inverse camera transform for the current filter pass. */
+    syncCssToWorld(matrix) {
+      this.uniforms.uCssToWorld = mat3FromPixi(matrix);
+    }
+
     applyWithLock(
       filterSystem,
       input,
@@ -362,7 +319,7 @@ export function FXMasterFilterEffectMixin(Base) {
             : canvas?.stage
             ? snappedStageMatrix().clone().invert()
             : PIXI.Matrix.IDENTITY.clone();
-        this.uniforms.uCssToWorld = mat3FromPixi(M);
+        this.syncCssToWorld(M);
       }
 
       try {
@@ -464,28 +421,14 @@ export function FXMasterFilterEffectMixin(Base) {
     }
 
     parseColorOption(raw, { defaultHex = "#000000" } = {}) {
-      if (typeof raw === "string") {
-        const rgb = [0, 0, 0];
-        try {
-          PIXI.utils.hex2rgb(PIXI.utils.string2hex(raw), rgb);
-        } catch (err) {
-          logger.debug("FXMaster:", err);
-        }
-        return rgb;
+      if (typeof raw !== "string" && !raw?.apply) return null;
+      const hex = typeof raw === "string" ? raw : raw.value ?? defaultHex;
+      try {
+        return PIXI.Color.shared.setValue(hex).toRgbArray();
+      } catch (err) {
+        logger.debug("FXMaster:", err);
+        return [0, 0, 0];
       }
-      if (raw && typeof raw === "object") {
-        const hex = raw.value ?? defaultHex;
-        const apply = !!raw.apply;
-        if (!apply) return null;
-        const rgb = [0, 0, 0];
-        try {
-          PIXI.utils.hex2rgb(PIXI.utils.string2hex(hex), rgb);
-        } catch (err) {
-          logger.debug("FXMaster:", err);
-        }
-        return rgb;
-      }
-      return null;
     }
 
     addFilterTicker(cb, { priority } = {}) {

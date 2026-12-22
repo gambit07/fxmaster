@@ -36,7 +36,7 @@ export class CrowsParticleEffect extends DefaultRectangleSpawnMixin(FXMasterPart
       tint: p.tint,
       ...createOrbitParameters(),
       ...this.shadowParameters,
-      ...createDirectionalMovementParameters(p),
+      ...createDirectionalMovementParameters(p, { synchronizedDirection: true, spread: 8 }),
       scale: p.scale,
       speed: p.speed,
       lifetime: p.lifetime,

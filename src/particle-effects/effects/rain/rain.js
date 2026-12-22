@@ -160,7 +160,7 @@ export class RainParticleEffect extends FXMasterParticleEffect {
       },
       scale: { ...p.scale, value: 2.277778 },
       direction: { ...p.direction, showWhen: { topDown: false } },
-      synchronizedDirection: { ...this.synchronizedDirectionParameter, showWhen: { topDown: false } },
+      synchronizedDirection: { ...this.synchronizedDirectionParameter, value: true, showWhen: { topDown: false } },
       speed: { ...p.speed, value: 0.644444 },
       lifetime: { ...p.lifetime, min: 2, value: 2.5, max: 5, step: 0.1, decimals: 1 },
       density: { ...p.density, min: 0.02, value: 2.29697, max: 5.8, step: 0.01, decimals: 2 },

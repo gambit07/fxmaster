@@ -1,6 +1,6 @@
 import { FXMasterBaseFormV2 } from "../../base-form.js";
 import { packageId } from "../../constants.js";
-import { deletionUpdate } from "../../utils.js";
+import { deletionUpdate, waitForAnimationFrames } from "../../utils.js";
 import { ApiEffectEditor } from "./api-effect-editor.js";
 import { logger } from "../../logger.js";
 import { getSceneEffectSourceInfo } from "../../common/effect-stack.js";
@@ -206,7 +206,7 @@ export class ApiEffectsManagement extends FXMasterBaseFormV2 {
     const pos = this._fxmIsDetachedHost() ? null : game.user.getFlag(packageId, "dialog-position-apieffects");
     if (!pos) return;
 
-    await new Promise((r) => requestAnimationFrame(r));
+    await waitForAnimationFrames();
 
     const element = this.element ?? null;
     if (!element || element.isConnected === false) return;

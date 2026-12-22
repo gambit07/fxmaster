@@ -4,7 +4,6 @@ import { getRenderedOcclusionState, getRenderedHoverFadeState } from "../utils/n
 import { getLevelArtworkWorldPlacement } from "../utils/level-artwork.js";
 import { FOUNDRY_GRID_STACK_UID, getOrderedEnabledEffectRenderRows } from "../common/effect-stack.js";
 import { FilterEffectsSceneManager } from "../filter-effects/filter-effects-scene-manager.js";
-import { FILTER_PRESENTATION_PASSES } from "../filter-effects/mixins/filter.js";
 import { SceneMaskManager } from "../common/base-effects-scene-manager.js";
 import {
   applyRegionBehaviorsToOverheadLevels,
@@ -19,6 +18,7 @@ import { SceneMaskPass } from "../utils/scene-mask-pass.js";
 import { SurfaceContentPlan } from "../utils/surface-content-plan.js";
 import { SurfaceMaskReuse } from "../utils/surface-mask-reuse.js";
 import { WeatherMaskReuse } from "../utils/weather-mask-reuse.js";
+import { DarknessFogInput, darknessFogPlacement } from "./darkness-fog-pass.js";
 import { PrimaryFramePass } from "./primary-frame-pass.js";
 import {
   getRenderTexturePassFailureRevision,
@@ -199,6 +199,9 @@ function hasActiveForegroundImage() {
  * Render the ordered FXMaster stack into a single post-scene output texture.
  */
 export class GlobalEffectsCompositor {
+  #afterVisibility = false;
+  #darknessFogInput = null;
+
   /** @type {GlobalEffectsCompositor|undefined} */
   static #instance;
 
@@ -426,6 +429,8 @@ export class GlobalEffectsCompositor {
     this.#strictSurfaceSearch = null;
     this.#strictTileContent.clear();
     this._primaryFramePass?.detach();
+    this.#releaseDarknessFogInput();
+    this.#afterVisibility = false;
     this._surfaceMaskReuse?.clear();
     this._weatherMaskReuse?.clear();
 
@@ -614,6 +619,15 @@ export class GlobalEffectsCompositor {
       return;
     }
 
+    const placement = this.#fogCompositingEnabled() ? darknessFogPlacement(rows) : "native";
+    this.#afterVisibility = placement !== "native";
+    if (placement !== "between") this.#releaseDarknessFogInput();
+    if (this._primaryFrame && this.#afterVisibility) {
+      this._primaryFrame.skipped = true;
+      this.#hideOutput();
+      return;
+    }
+
     if (!this._primaryFrame && this._preparePrimaryFrameReuse(rows, { presyncedCoreState })) return;
 
     try {
@@ -647,8 +661,7 @@ export class GlobalEffectsCompositor {
       this._hasSceneFilterRowsFrame = frameInfo.hasSceneFilterRows;
       this._forceGeneratedSceneClipFrame =
         !!canvas?.level && this._hasSelectedLevelParticleRowsFrame && this._hasSceneFilterRowsFrame;
-      frameInfo.needsOutputSceneMask =
-        this.#fogCompositingEnabled() || rows.some((row) => this.#rowNeedsOutputSceneMask(row));
+      frameInfo.needsOutputSceneMask = this.#afterVisibility || rows.some((row) => this.#rowNeedsOutputSceneMask(row));
       this._foregroundMaskFrameSerial = -1;
       this._foregroundMaskFrameTexture = null;
       this._foregroundVisibleMaskFrameSerial = -1;
@@ -694,7 +707,10 @@ export class GlobalEffectsCompositor {
         const previousDisplayState = this.#suspendDisplayOutput();
         let capturedBase = false;
         try {
-          capturedBase = this._primaryFrame?.copied || this._captureEnvironment(this._baseRT);
+          capturedBase =
+            placement === "before"
+              ? this.#captureRenderedVisibilityBase(this._baseRT)
+              : this._primaryFrame?.copied || this._captureEnvironment(this._baseRT);
         } finally {
           if (capturedBase) this.#restoreDisplayOutput(previousDisplayState);
         }
@@ -720,7 +736,15 @@ export class GlobalEffectsCompositor {
         const row = rows[rowIndex];
         if (this.#rowIsSuppressionOperator(row)) continue;
         if (row.kind === "fog") {
-          this.#captureFogIntoStackFrame(current);
+          if (placement === "between") {
+            if (!this.#captureRenderedVisibilityBase(next, current)) {
+              this.#hideOutput();
+              return;
+            }
+            const lower = current;
+            current = next;
+            next = lower;
+          }
           continue;
         }
         if (this.#rowIsFoundryGrid(row)) {
@@ -790,28 +814,9 @@ export class GlobalEffectsCompositor {
           });
 
           try {
-            const aboveDarknessResult = this.#renderAboveDarknessFilterContribution(row, filter, rowInput, {
-              rowUsesSelectedSurfaceMask,
-              useRegionLevelDrawOrderComposite,
-              rowOverlayMaskTexture,
-              restoreLevelBlockers,
-              wantsBelowForeground,
-              useCompositorSceneFilterSuppression,
-              weatherMaskTexture,
-            });
-            const presentationState = aboveDarknessResult.supported
-              ? this.#prepareFilterPresentationPass(filter, FILTER_PRESENTATION_PASSES.BELOW_DARKNESS)
-              : { supported: false, skip: false, cleanup: null };
-
-            try {
-              if (!presentationState.skip) {
-                if (useDirectSceneFilterClip) this.#applyDirectSceneFilterPass(filter, rowInput, next);
-                else this.#applyFilterPass(filter, rowInput, next);
-                applied = true;
-              }
-            } finally {
-              presentationState.cleanup?.();
-            }
+            if (useDirectSceneFilterClip) this.#applyDirectSceneFilterPass(filter, rowInput, next);
+            else this.#applyFilterPass(filter, rowInput, next);
+            applied = true;
           } finally {
             cleanupFilterPass?.();
             cleanupStackMask?.();
@@ -1072,7 +1077,7 @@ export class GlobalEffectsCompositor {
       presyncedCoreState &&
       !pass?.failed &&
       Number(globalThis.game?.release?.generation ?? 0) >= 14 &&
-      !this.#fogCompositingEnabled() &&
+      !this.#afterVisibility &&
       primary &&
       !primary.destroyed &&
       !primary.displayed &&
@@ -1345,6 +1350,7 @@ export class GlobalEffectsCompositor {
     let renderableRows = 0;
     for (const row of rows ?? []) {
       if (!row || this.#rowIsSuppressionOperator(row) || this.#rowIsFoundryGrid(row)) continue;
+      if (row.kind === "fog" && !this.#afterVisibility) continue;
       if (row.kind !== "filter" && row.kind !== "particle") return false;
       if (this.#getRowScope(row) !== "scene") return false;
       if (this.#rowUsesSelectedLevelSurfaceMask(row)) return false;
@@ -1504,17 +1510,6 @@ export class GlobalEffectsCompositor {
     return !!value;
   }
 
-  /**
-   * Return the presentation descriptor declared by a filter or particle effect class.
-   *
-   * @param {PIXI.Filter|null|undefined} filter
-   * @returns {object|null}
-   */
-  #getFilterAboveDarknessPresentationDescriptor(filter) {
-    const descriptor = filter?.constructor?.aboveDarknessPresentation ?? null;
-    return descriptor && typeof descriptor === "object" ? descriptor : null;
-  }
-
   /** Resolve above-darkness particle presentation from the committed runtime options. */
   #rowWantsAboveDarknessParticlePresentation(row, runtime) {
     return (
@@ -1525,71 +1520,19 @@ export class GlobalEffectsCompositor {
     );
   }
 
-  /**
-   * Return whether a filter row requests split above-darkness presentation.
-   *
-   * @param {object|null|undefined} row
-   * @param {PIXI.Filter|null|undefined} filter
-   * @returns {boolean}
-   */
-  #rowWantsAboveDarknessFilterPresentation(row, filter) {
-    if (row?.kind !== "filter" || !filter) return false;
-    if (this.#fogCompositingEnabled()) return false;
-    if (getSceneDarknessLevel(canvas?.scene) <= ACTIVE_DARKNESS_EPSILON) return false;
-
-    const descriptor = this.#getFilterAboveDarknessPresentationDescriptor(filter);
-    if (!descriptor || typeof filter.prepareFXMasterPresentationPass !== "function") return false;
-
-    const optionKey = String(descriptor.option ?? "aboveDarkness").trim() || "aboveDarkness";
-    const candidates = [row?.options, filter?.__fxmOptions, filter?.options, filter?._fxmStoredOptions];
-    for (const options of candidates) {
-      if (!options || typeof options !== "object" || !Object.hasOwn(options, optionKey)) continue;
-      return this.#resolveBooleanOption(options[optionKey]);
-    }
-
-    return false;
-  }
-
-  /**
-   * Prepare a filter for one presentation pass.
-   *
-   * @param {PIXI.Filter|null|undefined} filter
-   * @param {string} pass
-   * @returns {{supported: boolean, skip: boolean, cleanup: (() => void)|null}}
-   */
-  #prepareFilterPresentationPass(filter, pass) {
-    const unsupported = { supported: false, skip: false, cleanup: null };
-    if (!filter || typeof filter.prepareFXMasterPresentationPass !== "function") return unsupported;
-
-    let result;
+  /** Prepare particle light for the native band and restore the normal draw state after submission. */
+  #prepareParticleLight(effect) {
+    if (typeof effect?.prepareFXMasterPresentationPass !== "function") return null;
     try {
-      result = filter.prepareFXMasterPresentationPass(pass);
+      const result = effect.prepareFXMasterPresentationPass("aboveDarkness");
+      if (result === false) return null;
+      if (typeof result === "function") return { cleanup: result };
+      if (typeof result?.cleanup === "function") return result;
+      return { skip: result?.skip, cleanup: () => effect.prepareFXMasterPresentationPass("normal") };
     } catch (err) {
       logger.debug("FXMaster:", err);
-      return unsupported;
+      return null;
     }
-    if (result === false) return unsupported;
-
-    const cleanup =
-      typeof result === "function"
-        ? result
-        : result && typeof result === "object" && typeof result.cleanup === "function"
-        ? result.cleanup
-        : pass !== FILTER_PRESENTATION_PASSES.NORMAL
-        ? () => {
-            try {
-              filter.prepareFXMasterPresentationPass(FILTER_PRESENTATION_PASSES.NORMAL);
-            } catch (err) {
-              logger.debug("FXMaster:", err);
-            }
-          }
-        : null;
-
-    return {
-      supported: true,
-      skip: !!(result && typeof result === "object" && result.skip === true),
-      cleanup,
-    };
   }
 
   /**
@@ -3409,7 +3352,7 @@ export class GlobalEffectsCompositor {
     let hasParticleRow = false;
 
     for (const row of rows) {
-      if (this.#rowIsSuppressionOperator(row)) continue;
+      if (this.#rowIsSuppressionOperator(row) || (row?.kind === "fog" && !this.#afterVisibility)) continue;
       if (row?.kind !== "particle") return false;
       const runtime = row?.uid ? this.#resolveParticleRuntime(row.uid) : null;
       if (!runtime) return false;
@@ -8824,40 +8767,6 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Erase compositor-owned scene-filter suppression from a transparent contribution.
-   *
-   * @param {object|null|undefined} row
-   * @param {PIXI.RenderTexture|null|undefined} output
-   * @returns {boolean}
-   */
-  #eraseCompositorSceneFilterSuppression(row, output) {
-    if (!output || !this.#rowUsesCompositorSceneFilterSuppression(row)) return false;
-
-    let applied = false;
-    for (const entry of this.#activeSuppressionOperatorsForRow(row, "filters")) {
-      const region = entry?.region ?? null;
-      if (!region) continue;
-
-      const levelIds = this.#getSuppressionRegionRowOverlapLevelIds(region, row);
-      if (levelIds?.size !== 1) continue;
-
-      const combinedMask = this.#getCompositorSceneSuppressionCombinedMaskTexture(
-        row,
-        region,
-        "filters",
-        levelIds,
-        this.#suppressionOperatorEdgeFadePercent(entry.row),
-      );
-      if (!combinedMask) continue;
-
-      this.#eraseTextureFromRenderTexture(combinedMask, output);
-      applied = true;
-    }
-
-    return applied;
-  }
-
-  /**
    * Erase visible foreground coverage from an above-darkness contribution.
    *
    * @param {PIXI.RenderTexture|null|undefined} output
@@ -8873,14 +8782,13 @@ export class GlobalEffectsCompositor {
    * Composite one transparent effect contribution into the above-darkness accumulator.
    *
    * @param {PIXI.RenderTexture|null|undefined} texture
-   * @param {PIXI.Filter|null|undefined} filter
+   * @param {object} effect
    * @returns {boolean}
    */
-  #blendAboveDarknessContribution(texture, filter) {
+  #blendAboveDarknessContribution(texture, effect) {
     if (!texture || !this._aboveDarknessRawRT || !this._blitSprite) return false;
 
-    const descriptor = this.#getFilterAboveDarknessPresentationDescriptor(filter);
-    const rawBlendMode = descriptor?.blendMode;
+    const rawBlendMode = effect?.constructor?.aboveDarknessPresentation?.blendMode;
     const namedBlendMode =
       typeof rawBlendMode === "string" ? PIXI.BLEND_MODES?.[rawBlendMode.trim().toUpperCase()] : null;
     const blendMode = Number.isFinite(Number(rawBlendMode))
@@ -8948,85 +8856,6 @@ export class GlobalEffectsCompositor {
     return true;
   }
 
-  /**
-   * Render and constrain one above-darkness filter contribution.
-   *
-   * @param {object|null|undefined} row
-   * @param {PIXI.Filter|null|undefined} filter
-   * @param {PIXI.RenderTexture|null|undefined} rowInput
-   * @param {object} options
-   * @returns {{supported: boolean, rendered: boolean}}
-   */
-  #renderAboveDarknessFilterContribution(
-    row,
-    filter,
-    rowInput,
-    {
-      rowUsesSelectedSurfaceMask = false,
-      useRegionLevelDrawOrderComposite = false,
-      rowOverlayMaskTexture = null,
-      restoreLevelBlockers = false,
-      wantsBelowForeground = false,
-      useCompositorSceneFilterSuppression = false,
-      weatherMaskTexture = null,
-    } = {},
-  ) {
-    const unsupported = { supported: false, rendered: false };
-    if (!rowInput || !this.#rowWantsAboveDarknessFilterPresentation(row, filter)) return unsupported;
-
-    const belowState = this.#prepareFilterPresentationPass(filter, FILTER_PRESENTATION_PASSES.BELOW_DARKNESS);
-    if (!belowState.supported) return unsupported;
-    belowState.cleanup?.();
-
-    const presentationState = this.#prepareFilterPresentationPass(filter, FILTER_PRESENTATION_PASSES.ABOVE_DARKNESS);
-    if (!presentationState.supported) return unsupported;
-    if (presentationState.skip) {
-      presentationState.cleanup?.();
-      return { supported: true, rendered: false };
-    }
-    if (!this.#prepareAboveDarknessFrameResources()) {
-      presentationState.cleanup?.();
-      return unsupported;
-    }
-    if (
-      this._aboveDarknessContributionRendered &&
-      !this._aboveDarknessAccumulatorActive &&
-      !this.#promoteAboveDarknessFrameToAccumulator()
-    ) {
-      presentationState.cleanup?.();
-      return unsupported;
-    }
-
-    const rawTexture = this._aboveDarknessRawRT;
-    const scratchTexture = this._particleMaskScratchRT;
-    if (!rawTexture || !scratchTexture) {
-      presentationState.cleanup?.();
-      return unsupported;
-    }
-
-    try {
-      this.#applyFilterPass(filter, rowInput, rawTexture);
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-      return unsupported;
-    } finally {
-      presentationState.cleanup?.();
-    }
-
-    const contribution = this.#constrainAboveDarknessContribution(row, rawTexture, {
-      rowUsesSelectedSurfaceMask,
-      useRegionLevelDrawOrderComposite,
-      rowOverlayMaskTexture,
-      restoreLevelBlockers,
-      wantsBelowForeground,
-      useCompositorSceneFilterSuppression,
-      weatherMaskTexture,
-    });
-    if (!contribution) return unsupported;
-    const rendered = this.#blendAboveDarknessContribution(contribution, filter);
-    return rendered ? { supported: true, rendered: true } : unsupported;
-  }
-
   /** Render particle light without capturing artwork or inheriting live-band weather depth. */
   #renderAboveDarknessParticleContribution(row, runtime, options = {}) {
     if (!this.#prepareAboveDarknessFrameResources()) return false;
@@ -9038,9 +8867,9 @@ export class GlobalEffectsCompositor {
       return false;
     const rawTexture = this._aboveDarknessRawRT;
     if (!rawTexture || !this._particleMaskScratchRT || !this.#clearRenderTexture(rawTexture)) return false;
-    const presentation = this.#prepareFilterPresentationPass(runtime.fx, FILTER_PRESENTATION_PASSES.ABOVE_DARKNESS);
-    if (presentation.skip) {
-      presentation.cleanup?.();
+    const presentation = this.#prepareParticleLight(runtime.fx);
+    if (presentation?.skip) {
+      presentation?.cleanup?.();
       return false;
     }
     try {
@@ -9055,7 +8884,7 @@ export class GlobalEffectsCompositor {
       });
       if (!rendered) return false;
     } finally {
-      presentation.cleanup?.();
+      presentation?.cleanup?.();
     }
     const contribution = this.#constrainAboveDarknessContribution(row, rawTexture, options);
     return !!contribution && this.#blendAboveDarknessContribution(contribution, runtime.fx);
@@ -9072,7 +8901,6 @@ export class GlobalEffectsCompositor {
       rowOverlayMaskTexture = null,
       restoreLevelBlockers = false,
       wantsBelowForeground = false,
-      useCompositorSceneFilterSuppression = false,
       useCompositorSceneParticleSuppression = false,
       weatherMaskTexture = null,
     } = {},
@@ -9123,7 +8951,6 @@ export class GlobalEffectsCompositor {
         this.#eraseAboveDarknessForegroundCoverage(current);
       }
     }
-    if (useCompositorSceneFilterSuppression) this.#eraseCompositorSceneFilterSuppression(row, current);
     if (useCompositorSceneParticleSuppression) {
       this.#applyCompositorSceneParticleSuppression(row, PIXI.Texture.EMPTY, current);
     }
@@ -9850,7 +9677,7 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Hide the above-darkness filter contribution.
+   * Hide the above-darkness particle contribution.
    *
    * @returns {void}
    */
@@ -9935,6 +9762,7 @@ export class GlobalEffectsCompositor {
    * @returns {void}
    */
   #hideOutput() {
+    this.#releaseDarknessFogInput();
     this.#syncCompositedSceneParticleSources([], false);
     this.#restoreLiveGridMeshVisibility();
     this.#hideAboveDarknessOutput();
@@ -9969,7 +9797,7 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Return whether native fog participates in the ordered FX stack.
+   * Return whether native lighting and fog participate in the ordered FX stack.
    *
    * @returns {boolean}
    */
@@ -10059,7 +9887,8 @@ export class GlobalEffectsCompositor {
    * @returns {void}
    */
   syncFogCompositingSetting() {
-    this.#hideAboveDarknessOutput();
+    this.#hideOutput();
+    this.#afterVisibility = false;
     this.#attachDisplayContainer();
     this.#resetOutputSpriteTransform();
     this.#markDisplayParentRenderDirty({ structural: true });
@@ -10439,13 +10268,9 @@ export class GlobalEffectsCompositor {
       renderList.sortableChildren = false;
       renderList.__fxmObjects = [];
       renderList.render = function fxmRenderRenderedVisibilityCapture(renderer) {
-        for (const object of this.__fxmObjects ?? []) {
-          if (!object || object.destroyed || object.visible === false || object.renderable === false) continue;
-          try {
-            object.render?.(renderer);
-          } catch (err) {
-            logger.debug("FXMaster:", err);
-          }
+        for (const object of this.__fxmObjects) {
+          if (object.destroyed || object.visible === false || object.renderable === false) continue;
+          object.render(renderer);
         }
       };
       renderList.updateTransform = function fxmNoopRenderedVisibilityCaptureTransform() {};
@@ -10472,85 +10297,58 @@ export class GlobalEffectsCompositor {
       logger.debug("FXMaster:", err);
     }
 
-    const visibility = canvas?.visibility ?? null;
-    const interfaceGroup = canvas?.interface ?? null;
-    const visibilityIndex = visibility?.parent === rendered ? rendered.getChildIndex?.(visibility) ?? -1 : -1;
-    const interfaceIndex = interfaceGroup?.parent === rendered ? rendered.getChildIndex?.(interfaceGroup) ?? -1 : -1;
-
-    for (const child of rendered.children ?? []) {
-      if (!child || child.destroyed) continue;
+    for (const child of rendered.children) {
+      if (child === canvas.interface) break;
       if (child === this.layer || child === this._displayContainer || child === this._displaySprite) continue;
-      if (includeFoundryFogInFxStack() && child === visibility) continue;
-      if (interfaceGroup && child === interfaceGroup) break;
-      if (child.visible === false || child.renderable === false) continue;
-
-      const index = typeof rendered.getChildIndex === "function" ? rendered.getChildIndex(child) : -1;
-      if (visibilityIndex >= 0 && index > visibilityIndex) continue;
-      if (visibilityIndex < 0 && interfaceIndex >= 0 && index >= interfaceIndex) continue;
-      objects.push(child);
+      if (!child.destroyed && child.visible && child.renderable) objects.push(child);
+      if (child === canvas.visibility) break;
     }
 
     return objects;
   }
 
-  /** Composite native visibility at the authored stack position. */
-  #captureFogIntoStackFrame(renderTexture) {
-    const visibility = canvas?.visibility;
-    const renderer = canvas?.app?.renderer;
-    if (
-      !visibility ||
-      visibility.destroyed ||
-      !renderer ||
-      visibility.visible === false ||
-      visibility.renderable === false
-    )
-      return false;
-    this._syncCaptureTransforms(visibility);
-    renderTexturePass(renderer, visibility, { renderTexture, clear: false, skipUpdateTransform: true });
-    return true;
+  /** Remove the offscreen input when the layer changes or no effects straddle the visibility row. */
+  #releaseDarknessFogInput() {
+    if (this.#darknessFogInput && !this.#darknessFogInput.destroyed) this.#darknessFogInput.destroy();
+    this.#darknessFogInput = null;
   }
 
-  /** Capture the rendered scene up to visibility, excluding fog when stacked separately. */
-  #captureRenderedVisibilityBase(renderTexture) {
+  /** Render native scene lighting and fog together, optionally using the lower stack as the primary image. */
+  #captureRenderedVisibilityBase(renderTexture, lower = null) {
     const renderer = canvas?.app?.renderer;
-    const rendered = canvas?.rendered ?? null;
-    if (!renderer || !rendered || !renderTexture) return false;
+    const rendered = canvas?.rendered;
+    const primary = this.#getPrimaryDisplayParent();
+    if (!renderer || !rendered || !primary || !renderTexture || canvas.visibility?.parent !== rendered) return false;
+    if (lower && this.#texturesShareBaseTexture(lower, renderTexture)) return false;
     if (!this.#clearRenderTexture(renderTexture)) return false;
 
     this._syncCaptureTransforms(rendered);
-
     const renderList = this.#getRenderedVisibilityCaptureRenderList();
     const objects = this.#collectRenderedVisibilityCaptureObjects(rendered);
-    if (!objects.length) return true;
+    if (!objects.includes(canvas.environment)) return false;
+    if (canvas.visibility.visible && canvas.visibility.renderable && !objects.includes(canvas.visibility)) return false;
 
     renderList.__fxmObjects = objects;
-
+    let input = null;
     try {
-      renderTexturePass(renderer, renderList, {
-        renderTexture,
-        clear: false,
-        skipUpdateTransform: true,
-      });
-      return true;
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-      return false;
+      if (lower) {
+        if (!this.#darknessFogInput || this.#darknessFogInput.destroyed)
+          this.#darknessFogInput = new DarknessFogInput();
+        input = this.#darknessFogInput;
+        input.begin(primary, lower);
+      }
+      renderTexturePass(renderer, renderList, { renderTexture, clear: false, skipUpdateTransform: true });
+      return !input || input.drawn;
     } finally {
+      input?.end();
       renderList.__fxmObjects.length = 0;
     }
   }
 
-  /**
-   * Capture the current primary/environment output into the supplied render texture using live world transforms.
-   *
-   * @param {PIXI.RenderTexture} renderTexture
-   * @returns {boolean}
-   */
+  /** Capture the unlit primary scene using live world transforms. */
   _captureEnvironment(renderTexture) {
     const renderer = canvas?.app?.renderer;
     if (!renderer || !renderTexture) return false;
-
-    if (this.#fogCompositingEnabled()) return this.#captureRenderedVisibilityBase(renderTexture);
 
     const target = this.#getBaseCaptureTarget();
     if (!target) return false;
@@ -10595,7 +10393,7 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Ensure the display objects used by the above-darkness filter band.
+   * Ensure the display objects used by the above-darkness particle band.
    *
    * @returns {void}
    */
@@ -10792,7 +10590,7 @@ export class GlobalEffectsCompositor {
    * @returns {PIXI.DisplayObject|null}
    */
   #getPreferredSceneMask() {
-    if (!this._forceGeneratedSceneClipFrame && !this.#fogCompositingEnabled()) {
+    if (!this._forceGeneratedSceneClipFrame && !this.#afterVisibility) {
       const nativeMask = canvas?.masks?.scene ?? null;
       if (nativeMask && !nativeMask.destroyed) return nativeMask;
     }
@@ -10846,7 +10644,7 @@ export class GlobalEffectsCompositor {
   #getInsertionTarget(parent) {
     if (!parent) return null;
 
-    if (this.#fogCompositingEnabled() && parent === canvas?.rendered) {
+    if (this.#afterVisibility && parent === canvas?.rendered) {
       const visibility = canvas?.visibility ?? null;
       if (visibility?.parent === parent) return visibility;
       const environment = canvas?.environment ?? null;
@@ -10866,7 +10664,7 @@ export class GlobalEffectsCompositor {
    * @returns {PIXI.Container|null}
    */
   #getDisplayParent() {
-    if (this.#fogCompositingEnabled()) {
+    if (this.#afterVisibility) {
       const rendered = canvas?.rendered ?? null;
       if (rendered && !rendered.destroyed) return rendered;
     }
@@ -10875,7 +10673,7 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Return the parent for above-darkness filter presentation.
+   * Return the parent for above-darkness particle presentation.
    *
    * @returns {PIXI.Container|null}
    */
@@ -10890,7 +10688,7 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Attach the above-darkness filter band below the live particle band.
+   * Attach the above-darkness particle band below the live particle band.
    *
    * @returns {boolean}
    */
@@ -11286,7 +11084,7 @@ export class GlobalEffectsCompositor {
   }
 
   /**
-   * Ensure render textures used by the above-darkness filter band.
+   * Ensure render textures used by the above-darkness particle band.
    *
    * @returns {boolean}
    */

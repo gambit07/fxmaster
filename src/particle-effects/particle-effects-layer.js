@@ -433,12 +433,8 @@ function particleTrailReadBottomElevation(source) {
 
 function particleTrailReadElevationThreshold(options = {}) {
   const raw = normalizeStoredParticleOptionValue(options?.backgroundInteractionElevationThreshold);
-  if (typeof raw === "string") {
-    const text = raw.trim();
-    if (/^(?:∞|inf(?:inity)?|infinite)$/i.test(text)) return Infinity;
-  }
+  if (raw == null || (typeof raw === "string" && !raw.trim())) return Infinity;
   const number = Number(raw);
-  if (number === Infinity) return Infinity;
   if (Number.isFinite(number)) return Math.max(0, number);
   return Infinity;
 }
@@ -694,7 +690,6 @@ function destroyParticleMaskSprite(maskSprite, container = null) {
 }
 
 const PARTICLE_RUNTIME_IN_PLACE_OPTION_KEYS = new Set([
-  "aboveDarkness",
   "belowTokens",
   "belowTiles",
   "belowForeground",
@@ -1206,9 +1201,9 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
   }
 
   /**
-   * Advance every active and fading persistent particle background.
-   *
-   * @returns {void}
+   * Capture a visible token’s position, dimensions, elevation and assigned Levels for trail sampling.
+   * @param {Token} token
+   * @returns {object|null}
    */
   _particleTrailTokenSnapshot(token) {
     if (!token || token.destroyed || token.isPreview) return null;
@@ -4310,10 +4305,15 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
       const defaultBM = EffectClass?.defaultConfig?.blendMode ?? PIXI.BLEND_MODES.NORMAL;
 
       const effectOptions = wrapStoredParticleOptions(params?.options ?? {});
-      const scopedParticleContext = regionParticleContext
-        ? { ...regionParticleContext, regionId, behaviorId: behavior?.id ?? null }
-        : null;
-      if (scopedParticleContext) effectOptions.__fxmParticleContext = scopedParticleContext;
+      const scopedParticleContext = {
+        ...regionParticleContext,
+        scope: "region",
+        sceneId: canvas.scene.id,
+        regionId,
+        behaviorId: behavior.id,
+        type,
+      };
+      effectOptions.__fxmParticleContext = scopedParticleContext;
       const uid = buildRegionEffectUid("particle", regionId, behavior.id, type);
       const edgeFadePercent = getRegionBehaviorEdgeFadePercent(behavior);
       const edgeFadeCtx = this._buildPerParticleEdgeFadeContext(placeable, edgeFadePercent);
@@ -4335,7 +4335,7 @@ export class ParticleEffectsLayer extends BaseEffectsLayer {
       container.addChild(spr);
 
       const fx = new EffectClass(effectOptions);
-      if (scopedParticleContext) fx.__fxmParticleContext = scopedParticleContext;
+      fx.__fxmParticleContext = scopedParticleContext;
       installRegionBoundaryAvoidance(fx, placeable, effectOptions);
       fx.__fxmOptions = effectOptions;
       fx.__fxmBackgroundState = params?.state && typeof params.state === "object" ? params.state : {};

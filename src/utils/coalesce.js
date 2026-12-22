@@ -14,6 +14,21 @@ import { logger } from "../logger.js";
 const _stateMap = new Map();
 
 /**
+ * Wait for the requested number of animation frames before continuing a UI or canvas update.
+ * @param {number} [count=1]
+ * @returns {Promise<void>}
+ */
+export function waitForAnimationFrames(count = 1) {
+  return new Promise((resolve) => {
+    function advance() {
+      if (--count > 0) requestAnimationFrame(advance);
+      else resolve();
+    }
+    requestAnimationFrame(advance);
+  });
+}
+
+/**
  * Cancel all pending coalesced callbacks and clear the state map. Called on `canvasInit` to release references to destroyed PIXI objects.
  */
 export function clearCoalesceMap() {
@@ -72,7 +87,6 @@ export function coalesceNextFrame(fn, { key } = {}) {
     });
   };
 
-  /** @type {any} */
   function wrapper(...args) {
     const s = getState();
     s.args = args;

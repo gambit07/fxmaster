@@ -98,11 +98,12 @@ export function cleanupRegionParticleEffects(regionId) {
  * @returns {void}
  */
 export function updateSceneControlHighlights() {
-  const scene = canvas?.scene;
+  const scene = globalThis.canvas?.scene;
   if (!scene) return;
 
-  const effects = scene.getFlag(packageId, "effects") ?? {};
-  const filters = scene.getFlag(packageId, "filters") ?? {};
+  const disabled = game.settings.get(packageId, "disableControlsButtonHighlighting");
+  const effects = disabled ? {} : scene.getFlag(packageId, "effects") ?? {};
+  const filters = disabled ? {} : scene.getFlag(packageId, "filters") ?? {};
 
   const isDeletionKey = isLegacyOperatorKey;
   const isCoreKey = (id) => typeof id === "string" && id.startsWith("core_");

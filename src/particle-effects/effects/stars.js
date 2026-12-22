@@ -1,3 +1,4 @@
+import { createOrbitParameters } from "../parameter-builders.js";
 import { FXMasterParticleEffect } from "../effect.js";
 import { withSteppedGradientColor } from "../mixins/with-stepped-gradient-color.js";
 
@@ -36,17 +37,7 @@ export class StarsParticleEffect extends FXMasterParticleEffect {
           value: "#bee8ee",
         },
       },
-      orbit: { label: "FXMASTER.Params.Orbit", type: "checkbox", value: false },
-      orbitDistance: {
-        label: "FXMASTER.Params.OrbitDistance",
-        type: "range",
-        min: 0,
-        value: 0.5,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { orbit: true },
-      },
+      ...createOrbitParameters(),
       scale: p.scale,
       speed: p.speed,
       lifetime: p.lifetime,

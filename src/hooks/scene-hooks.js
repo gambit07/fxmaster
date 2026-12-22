@@ -27,19 +27,7 @@ import { PARAMETER_RANGE_MIGRATION_VERSION } from "../migrations/parameter-range
 import { FilterEffectsSceneManager } from "../filter-effects/filter-effects-scene-manager.js";
 import { invalidateEffectStackCache } from "../common/effect-stack.js";
 import { SceneMaskManager } from "../common/base-effects-scene-manager.js";
-import {
-  ParticleEffectsRegionBehaviorConfig,
-  SuppressSceneParticlesRegionBehaviorConfig,
-} from "../particle-effects/particle-effects-region-config.js";
-import {
-  FilterEffectsRegionBehaviorConfig,
-  SuppressSceneFiltersRegionBehaviorConfig,
-} from "../filter-effects/filter-effects-region-config.js";
 
-const PARTICLE_TYPE = `${packageId}.particleEffectsRegion`;
-const FILTER_TYPE = `${packageId}.filterEffectsRegion`;
-const SUPPRESS_SCENE_FILTERS = `${packageId}.suppressSceneFilters`;
-const SUPPRESS_SCENE_PARTICLES = `${packageId}.suppressSceneParticles`;
 const POST_CANVAS_PAN_RADIAL_FOLLOWUP_DELAY_MS = 10;
 
 /**
@@ -141,24 +129,14 @@ export function registerSceneHooks(ctx) {
     if (game.settings.get(packageId, "releaseMessage") !== version && game.user.isGM) {
       const content = `
         <div class="fxmaster-announcement" style="border:4px solid #4A90E2; border-radius:6px; padding:12px;">
-          <h3 style="margin:0;">🎉Welcome to Gambit's FXMaster V8.5.0!</h3>
-            <p style="font-size: 1em;">Enhanced functionality! This release focuses on additional performance tweaks, better window layouts, enhanced manage layers functionality, and re-designed Particle and Filter Region effect windows!</p><p style="font-size: 1em;">Please check out the <a href= "https://github.com/gambit07/fxmaster/releases/latest" target="_blank" style="color: #dd6b20; text-decoration: none; font-weight: bold;">Release Notes</a> for more detail.</p><ul><li>If you'd like to support my development time and get access to these modules <ul><li><a href="https://foundryvtt.com/packages/fxmaster-plus" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's FXMaster+</a></li><li><a href="https://foundryvtt.com/packages/gambitsGames" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Games</a></li><li><a href="https://foundryvtt.com/packages/gambitsAssetPreviewer" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Asset Previewer</a></li><li><a href="https://foundryvtt.com/packages/gambitsImageViewer" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Image Viewer</a></li><li><a href="https://foundryvtt.com/packages/gambitsEnhancedDrawing" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Enhanced Drawing (Early Access)</a></li></ul>Please consider supporting the project on <a href="https://patreon.com/GambitsLounge" target="_blank" style="color: #dd6b20; text-decoration: none; font-weight: bold;">Patreon</a>.</li><li><b>FXMaster+</b> adds an additional <b>20+</b> effects to FXMaster! FXMaster+ also allows you to quickly build your own Particle Effects for even more flexibility.</li><li>If you are a <b>NEW</b> FXMaster user: Checkout the <a href="#" data-fxmaster-action="open-overview" style="color: #2dbcff; text-decoration: none; font-weight: bold;">FXMaster Overview</a></li><li>If you have any questions about the module feel free to join the <a href= "https://discord.gg/YvxHrJ4tVu" target="_blank" style="color: #4e5d94; text-decoration: none; font-weight: bold;">Discord</a>!</li></ul></div>
+          <h3 style="margin:0;">🎉 ${game.i18n.format("FXMASTER.Common.ReleaseHeading", {
+            module: "Gambit's FXMaster",
+            version,
+          })}</h3>
+            <p style="font-size: 1em;">New Wind filter in FXMaster! The Wind filter can interact with many other filters and particles, globally changing their direction when their Synchronized Direction parameter is turned on, Ex: Autumn Leaves can change direction automatically with the Wind effect. The Wind Painting parameter can be used to paint on the canvas for trees, bushes, flags, and more. Painting these areas will also cause them to move with the flow of the wind for realistic sway and distortion! Many app menu design tweaks to hopefully improve user experience and make things a bit more visually straightforward to find. Various updates to improve effect defaults.</p><p style="font-size: 1em;">Please check out the <a href= "https://github.com/gambit07/fxmaster/releases/latest" target="_blank" style="color: #dd6b20; text-decoration: none; font-weight: bold;">Release Notes</a> for more detail.</p><ul><li>If you'd like to support my development time and get access to these modules <ul><li><a href="https://foundryvtt.com/packages/fxmaster-plus" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's FXMaster+</a></li><li><a href="https://foundryvtt.com/packages/gambitsGames" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Games</a></li><li><a href="https://foundryvtt.com/packages/gambitsAssetPreviewer" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Asset Previewer</a></li><li><a href="https://foundryvtt.com/packages/gambitsImageViewer" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Image Viewer</a></li><li><a href="https://foundryvtt.com/packages/gambitsEnhancedDrawing" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Enhanced Drawing (Early Access)</a></li></ul>Please consider supporting the project on <a href="https://patreon.com/GambitsLounge" target="_blank" style="color: #dd6b20; text-decoration: none; font-weight: bold;">Patreon</a>.</li><li><b>FXMaster+</b> adds an additional <b>20+</b> effects to FXMaster! FXMaster+ also allows you to quickly build your own Particle Effects for even more flexibility.</li><li>If you are a <b>NEW</b> FXMaster user: Checkout the <a href="#" data-fxmaster-action="open-overview" style="color: #2dbcff; text-decoration: none; font-weight: bold;">FXMaster Overview</a></li><li>If you have any questions about the module feel free to join the <a href= "https://discord.gg/YvxHrJ4tVu" target="_blank" style="color: #4e5d94; text-decoration: none; font-weight: bold;">Discord</a>!</li></ul></div>
       `;
       ChatMessage.create({ content });
       game.settings.set(packageId, "releaseMessage", version);
-    }
-
-    const sheetClasses = CONFIG?.RegionBehavior?.sheetClasses;
-    if (sheetClasses) {
-      const setSheet = (type, cls) => {
-        sheetClasses[type] ??= {};
-        sheetClasses[type]["core.RegionBehaviorConfig"] ??= {};
-        sheetClasses[type]["core.RegionBehaviorConfig"].cls = cls;
-      };
-      setSheet(PARTICLE_TYPE, ParticleEffectsRegionBehaviorConfig);
-      setSheet(SUPPRESS_SCENE_PARTICLES, SuppressSceneParticlesRegionBehaviorConfig);
-      setSheet(FILTER_TYPE, FilterEffectsRegionBehaviorConfig);
-      setSheet(SUPPRESS_SCENE_FILTERS, SuppressSceneFiltersRegionBehaviorConfig);
     }
 
     const directionVersionBefore =

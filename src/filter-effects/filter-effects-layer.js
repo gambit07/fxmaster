@@ -7,6 +7,7 @@
  * - Exposes live runtime lookups for the global compositor stack.
  */
 import { packageId, MAX_EDGES } from "../constants.js";
+import { SynchronizedDirectionRuntime } from "../common/synchronized-direction.js";
 import { logger } from "../logger.js";
 import { isEnabled } from "../settings.js";
 import { normalize } from "./mixins/filter.js";
@@ -266,33 +267,98 @@ function _analyzeAnalyticShape(placeable) {
   return analyticFrom({ ...s, type }, 0);
 }
 
-/** Read live edge-fade values without rebuilding complete filter options. */
-function _regionMaxFadeFrac(behaviors) {
-  let maxFrac = 0;
-  const filterTypes = globalThis.CONFIG?.fxmaster?.filterEffects;
-  const types = Object.keys(filterTypes ?? {});
-  const includeFade = (value) => {
-    const raw = Number(value ?? 0);
-    if (!Number.isFinite(raw) || raw <= 0) return;
-    const frac = raw > 1 ? Math.min(1, raw / 100) : Math.min(1, raw);
-    if (frac > maxFrac) maxFrac = frac;
+/** Resolve region edge distances once for all filters, including material transitions with Edge Fade off. */
+function _regionEdgeGeometry(behaviors, placeable, worldBounds, regionId, cache) {
+  let maxFade = 0;
+  let bandWidth = 0;
+  const filterTypes = CONFIG.fxmaster.filterEffects;
+  const types = Object.keys(filterTypes);
+  const include = (type, settings, prefix) => {
+    const raw = Number(settings?.[prefix + "fadePercent"]);
+    if (Number.isFinite(raw) && raw > 0) maxFade = Math.max(maxFade, raw > 1 ? Math.min(1, raw / 100) : raw);
+    const filter = filterTypes[type];
+    const band = filter?.regionEdgeBand;
+    if (band && (settings?.[prefix + band.option] ?? filter.parameters[band.option].value) > 0) {
+      bandWidth = Math.max(bandWidth, band.gridUnits * canvas.dimensions.size);
+    }
   };
 
-  for (const b of behaviors ?? []) {
-    const system = fxmGetRegionBehaviorSystem(b, { snapshot: false });
+  for (const behavior of behaviors) {
+    const system = fxmGetRegionBehaviorSystem(behavior, { snapshot: false });
     let hasSystemEffects = false;
     for (const type of types) {
-      if (!system?.[`${type}_enabled`]) continue;
+      if (!system?.[type + "_enabled"]) continue;
       hasSystemEffects = true;
-      includeFade(system[`${type}_fadePercent`]);
+      include(type, system, type + "_");
     }
-    if (!hasSystemEffects && (!filterTypes || b?.__fxmLivePreview !== true)) {
-      const definitions = b?.getFlag?.(packageId, "filters") ?? {};
-      for (const { options } of Object.values(definitions)) includeFade(options?.fadePercent);
+    if (!hasSystemEffects && behavior.__fxmLivePreview !== true) {
+      const definitions = behavior.getFlag?.(packageId, "filters") ?? {};
+      for (const { type, options } of Object.values(definitions)) include(type, options, "");
     }
   }
 
-  return maxFrac;
+  const needed = maxFade > 0 || bandWidth > 0;
+  const complex = hasMultipleNonHoleShapes(placeable) || (needed && _regionHasHoleShapes(placeable));
+  const shape = complex ? null : _analyzeAnalyticShape(placeable);
+  if (shape) {
+    return {
+      mode: shape.mode,
+      center: new Float32Array([shape.center.x, shape.center.y]),
+      half: new Float32Array([Math.max(1e-6, shape.half.x), Math.max(1e-6, shape.half.y)]),
+      rotation: shape.rotation || 0,
+    };
+  }
+  if (!needed) return { mode: -1 };
+
+  const insideMax = estimateRegionInradius(placeable);
+  const edges = new Float32Array(MAX_EDGES * 4);
+  if (!complex) {
+    /** Detect excess edges before simplification so detailed banks keep their original outline. */
+    const segments = buildPolygonEdges(placeable, { maxEdges: MAX_EDGES + (bandWidth > 0 ? 1 : 0) });
+    if (segments.length > 0 && segments.length <= edges.length) {
+      edges.set(segments);
+      return { mode: 0, edges, count: segments.length / 4, insideMax };
+    }
+  }
+
+  const geomKey = regionMaskGeometrySignature(placeable);
+  const maxDistWorld = Math.max(1e-6, maxFade * insideMax, Math.min(bandWidth, insideMax));
+  let sdf = cache.get(regionId);
+  if (!sdf || sdf.geomKey !== geomKey || sdf.maxDistWorld + 1e-6 < maxDistWorld) {
+    const built = _buildRegionSDF_FromBinary(placeable, worldBounds, { maxDistWorld });
+    try {
+      sdf?.texture?.destroy(true);
+    } catch (err) {
+      logger.debug("FXMaster:", err);
+    }
+    sdf = { ...built, geomKey, maxDistWorld };
+    cache.set(regionId, sdf);
+  }
+  return { mode: 0, edges, count: 0, insideMax, sdf };
+}
+
+/** Bind the same geometry on initial render and subsequent mask refreshes. */
+function _bindRegionEdges(u, geometry) {
+  const { mode, sdf } = geometry;
+  u.uRegionShape = mode;
+  u.uUseSdf = sdf ? 1 : 0;
+  if ("uEdgeCount" in u) u.uEdgeCount = geometry.count ?? 0;
+  if (mode === 1 || mode === 2) {
+    u.uCenter = geometry.center;
+    u.uHalfSize = geometry.half;
+    u.uRotation = geometry.rotation;
+  } else if (mode === 0) {
+    if ("uEdges" in u) u.uEdges = geometry.edges;
+    if ("uSdfInsideMax" in u) u.uSdfInsideMax = geometry.insideMax;
+    u.uSdf = sdf ? sdf.texture : PIXI.Texture.WHITE;
+    u.uUvFromWorld = sdf ? sdf.uUvFromWorld : new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    u.uSdfTexel = sdf ? sdf.uSdfTexel : new Float32Array([1, 1]);
+    const decode = sdf ? sdf.uSdfScaleOff : new Float32Array([1, 0]);
+    if (u.uSdfScaleOff instanceof Float32Array && u.uSdfScaleOff.length >= 4) {
+      u.uSdfScaleOff.set(sdf ? sdf.uSdfScaleOff4 : [1, 0, 0, 1]);
+    } else if ("uSdfScaleOff" in u) u.uSdfScaleOff = decode;
+    if ("uSdfDecode" in u) u.uSdfDecode = decode;
+  }
 }
 
 function _edtSignedFromBinary(binaryCanvas, { encK = 8.0 } = {}) {
@@ -964,105 +1030,7 @@ export class FilterEffectsLayer extends BaseEffectsLayer {
     const cssToWorldMat3 = mat3FromPixi(cssToWorld);
     const worldPerCss = 0.5 * (Math.hypot(cssToWorld.a, cssToWorld.b) + Math.hypot(cssToWorld.c, cssToWorld.d));
 
-    const analytic = _analyzeAnalyticShape(placeable);
-    const maxFadeFrac = _regionMaxFadeFrac(activeBehaviors);
-    const wantsEdgeFade = maxFadeFrac > 0;
-    const hasHoles = _regionHasHoleShapes(placeable);
-    const forceMultiSdf = hasMultipleNonHoleShapes(placeable);
-    const forceComplexFade = forceMultiSdf || (wantsEdgeFade && hasHoles);
-
-    /** Polygon edge lists are only needed when doing polygon-based edge fading (uRegionShape=0). For the common single-shape analytic cases (rect/circle/ellipse) skip computing edges entirely for performance. */
-    let edgeCount = 0;
-    const uEdgesArray = new Float32Array(MAX_EDGES * 4);
-
-    let fadeMode = -1;
-    let fadeCenter = null,
-      fadeHalf = null,
-      fadeRotation = 0;
-    let sdfTex = null,
-      uUvFromWorld = null,
-      uSdfScaleOff = null,
-      uSdfScaleOff4 = null,
-      uSdfTexel = null,
-      uSdfInsideMax = 0;
-
-    /** For uRegionShape=0 (polygon) Edge Fade %, decide between edge-list (fastPoly) and SDF (% fade). Multi-shape regions always use the SDF path. */
-    let fastPoly = false;
-
-    if (analytic && !forceComplexFade) {
-      fadeMode = analytic.mode;
-      fadeCenter = new Float32Array([analytic.center.x, analytic.center.y]);
-      fadeHalf = new Float32Array([Math.max(1e-6, analytic.half.x), Math.max(1e-6, analytic.half.y)]);
-      fadeRotation = analytic.rotation || 0;
-    } else if (wantsEdgeFade) {
-      fadeMode = 0;
-
-      uSdfInsideMax = estimateRegionInradius(placeable);
-
-      fastPoly = !forceComplexFade && !analytic;
-
-      if (fastPoly) {
-        const builtEdges = buildPolygonEdges(placeable, { maxEdges: MAX_EDGES }) || [];
-        edgeCount = Math.min((builtEdges.length / 4) | 0, MAX_EDGES);
-        if (edgeCount > 0) uEdgesArray.set(builtEdges.slice(0, edgeCount * 4));
-
-        sdfTex = PIXI.Texture.WHITE;
-        uUvFromWorld = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
-        uSdfScaleOff = new Float32Array([1, 0]);
-        uSdfScaleOff4 = new Float32Array([1, 0, 0, 1]);
-        uSdfTexel = new Float32Array([1, 1]);
-      } else {
-        const geomKey = regionMaskGeometrySignature(placeable);
-
-        const desiredMaxDistWorld = Math.max(1e-6, maxFadeFrac * uSdfInsideMax);
-
-        let cacheEntry = this._sdfCache.get(regionId);
-        const needsRebuild =
-          !cacheEntry ||
-          cacheEntry.geomKey !== geomKey ||
-          (Number(cacheEntry.maxDistWorld) || 0) + 1e-6 < desiredMaxDistWorld;
-
-        if (needsRebuild) {
-          try {
-            cacheEntry?.texture?.destroy(true);
-          } catch (err) {
-            logger.debug("FXMaster:", err);
-          }
-          const built = _buildRegionSDF_FromBinary(
-            placeable,
-            {
-              x: worldBoundsRect.x,
-              y: worldBoundsRect.y,
-              width: worldBoundsRect.width,
-              height: worldBoundsRect.height,
-            },
-            { maxDistWorld: desiredMaxDistWorld },
-          );
-          cacheEntry = {
-            geomKey,
-            maxDistWorld: desiredMaxDistWorld,
-            texture: built.texture,
-            uUvFromWorld: built.uUvFromWorld,
-            uSdfScaleOff: built.uSdfScaleOff,
-            uSdfScaleOff4: built.uSdfScaleOff4,
-            uSdfTexel: built.uSdfTexel,
-          };
-          this._sdfCache.set(regionId, cacheEntry);
-        }
-
-        sdfTex = cacheEntry.texture;
-        uUvFromWorld = cacheEntry.uUvFromWorld;
-        uSdfScaleOff = cacheEntry.uSdfScaleOff;
-        uSdfScaleOff4 = cacheEntry.uSdfScaleOff4;
-
-        const bt = cacheEntry.texture?.baseTexture;
-        const w = Math.max(1, bt?.width | 0);
-        const h = Math.max(1, bt?.height | 0);
-        uSdfTexel = new Float32Array([1 / w, 1 / h]);
-
-        edgeCount = 0;
-      }
-    }
+    const geometry = _regionEdgeGeometry(activeBehaviors, placeable, worldBoundsRect, regionId, this._sdfCache);
 
     let maskCutoutTokensRT = null;
     let maskCutoutTilesRT = null;
@@ -1173,52 +1141,12 @@ export class FilterEffectsLayer extends BaseEffectsLayer {
         const fadeFrac = raw > 1 ? Math.min(1, raw / 100) : Math.min(1, raw);
         const fadeWorld = fadeFrac > 0 ? edgeFadeWorldWidth(placeable, fadeFrac) : 0;
 
-        u.uRegionShape = fadeMode;
-
-        u.uUseSdf = fadeMode === 0 && !fastPoly && sdfTex ? 1 : 0;
-
-        if (fadeMode === 0) {
-          if ("uFadePct" in u) u.uFadePct = fadeFrac;
-          if ("uUsePct" in u) u.uUsePct = 1.0;
-          if ("uFadeWorld" in u) u.uFadeWorld = 0.0;
-        } else {
-          if ("uFadePct" in u) u.uFadePct = fadeFrac;
-          if ("uFadeWorld" in u) u.uFadeWorld = fadeWorld;
-          if ("uUsePct" in u) u.uUsePct = "uFadePct" in u ? 1.0 : 0.0;
-        }
-
+        _bindRegionEdges(u, geometry);
+        if ("uFadePct" in u) u.uFadePct = fadeFrac;
+        if ("uUsePct" in u) u.uUsePct = geometry.mode === 0 || "uFadePct" in u ? 1 : 0;
+        if ("uFadeWorld" in u) u.uFadeWorld = geometry.mode === 0 ? 0 : fadeWorld;
         if ("uSmoothKWorld" in u) {
           u.uSmoothKWorld = Math.max(fadeWorld > 0 ? 0.25 * fadeWorld : defaultSmoothK, 1e-6);
-        }
-
-        if (fadeMode === 1 || fadeMode === 2) {
-          u.uCenter = fadeCenter;
-          u.uHalfSize = fadeHalf;
-          u.uRotation = fadeRotation || 0.0;
-          if ("uEdges" in u) {
-            u.uEdges = uEdgesArray;
-            if ("uEdgeCount" in u) u.uEdgeCount = edgeCount;
-          }
-        } else if (fadeMode === 0) {
-          u.uSdf = sdfTex;
-          u.uUvFromWorld = uUvFromWorld;
-
-          if (u.uSdfScaleOff instanceof Float32Array && u.uSdfScaleOff.length >= 4 && uSdfScaleOff4) {
-            u.uSdfScaleOff[0] = uSdfScaleOff4[0];
-            u.uSdfScaleOff[1] = uSdfScaleOff4[1];
-            u.uSdfScaleOff[2] = uSdfScaleOff4[2];
-            u.uSdfScaleOff[3] = uSdfScaleOff4[3];
-          } else if ("uSdfScaleOff" in u) {
-            u.uSdfScaleOff = uSdfScaleOff;
-          }
-          if ("uSdfDecode" in u) u.uSdfDecode = uSdfScaleOff;
-
-          u.uSdfTexel = uSdfTexel;
-          if ("uSdfInsideMax" in u) u.uSdfInsideMax = uSdfInsideMax;
-          if ("uEdges" in u) {
-            u.uEdges = uEdgesArray;
-            if ("uEdgeCount" in u) u.uEdgeCount = edgeCount;
-          }
         }
       }
 
@@ -1515,28 +1443,11 @@ export class FilterEffectsLayer extends BaseEffectsLayer {
     const cssToWorld = Ms.clone().invert();
     const cssToWorldMat3 = mat3FromPixi(cssToWorld);
 
-    const analytic = _analyzeAnalyticShape(placeable);
     const behaviors = normalizeBehaviorDocs(placeable?.document?.behaviors).filter(
       (behavior) => behavior.type === FILTER_TYPE && !behavior.disabled,
     );
-    const maxFadeFrac = _regionMaxFadeFrac(behaviors);
-    const wantsEdgeFade = maxFadeFrac > 0;
-    const hasHoles = _regionHasHoleShapes(placeable);
-    const forceMultiSdf = hasMultipleNonHoleShapes(placeable);
-    const forceComplexFade = forceMultiSdf || (wantsEdgeFade && hasHoles);
-    const mode = wantsEdgeFade && (forceComplexFade || !analytic) ? 0 : analytic ? analytic.mode : -1;
-
-    const fastPoly = mode === 0 && !forceComplexFade && !analytic;
-
+    const geometry = _regionEdgeGeometry(behaviors, placeable, boundsContext.worldBoundsRect, regionId, this._sdfCache);
     const worldPerCss = 0.5 * (Math.hypot(cssToWorld.a, cssToWorld.b) + Math.hypot(cssToWorld.c, cssToWorld.d));
-
-    let edgeCount = 0;
-    const uEdgesArray = new Float32Array(MAX_EDGES * 4);
-    if (mode === 0 && fastPoly) {
-      const builtEdges = buildPolygonEdges(placeable, { maxEdges: MAX_EDGES }) || [];
-      edgeCount = Math.min((builtEdges.length / 4) | 0, MAX_EDGES);
-      if (edgeCount > 0) uEdgesArray.set(builtEdges.slice(0, edgeCount * 4));
-    }
 
     for (const f of entry.filters) {
       const u = f?.uniforms;
@@ -1571,92 +1482,15 @@ export class FilterEffectsLayer extends BaseEffectsLayer {
       };
 
       u.uCssToWorld = cssToWorldMat3;
-      u.uRegionShape = mode;
-
-      /** 1 => SDF-backed polygon fades; 0 => edge-list (fastPoly) fades. */
-      u.uUseSdf = mode === 0 && !fastPoly ? 1.0 : 0.0;
-
-      if (mode === 0) {
-        const insideMax = estimateRegionInradius(placeable);
-
-        const worldBoundsRect = boundsContext.worldBoundsRect;
-        let sdfTex = PIXI.Texture.WHITE;
-        let uUvFromWorld = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
-        let uSdfScaleOff = new Float32Array([1, 0]);
-        let uSdfScaleOff4 = new Float32Array([1, 0, 0, 1]);
-        let uSdfTexel = new Float32Array([1, 1]);
-
-        if (!fastPoly) {
-          let sdf = this._sdfCache.get(regionId);
-          const geomKey = regionMaskGeometrySignature(placeable);
-          if (!sdf || sdf.geomKey !== geomKey) {
-            try {
-              sdf?.texture?.destroy(true);
-            } catch (err) {
-              logger.debug("FXMaster:", err);
-            }
-            const b = _buildRegionSDF_FromBinary(placeable, {
-              x: worldBoundsRect.x,
-              y: worldBoundsRect.y,
-              width: worldBoundsRect.width,
-              height: worldBoundsRect.height,
-            });
-            sdf = {
-              geomKey,
-              texture: b.texture,
-              uUvFromWorld: b.uUvFromWorld,
-              uSdfScaleOff: b.uSdfScaleOff,
-              uSdfScaleOff4: b.uSdfScaleOff4,
-              uSdfTexel: b.uSdfTexel,
-            };
-            this._sdfCache.set(regionId, sdf);
-          }
-
-          sdfTex = sdf.texture;
-          uUvFromWorld = sdf.uUvFromWorld;
-          uSdfScaleOff = sdf.uSdfScaleOff;
-          uSdfScaleOff4 = sdf.uSdfScaleOff4;
-
-          const bt = sdf.texture?.baseTexture;
-          const w = Math.max(1, bt?.width | 0);
-          const h = Math.max(1, bt?.height | 0);
-          uSdfTexel = new Float32Array([1 / w, 1 / h]);
-        }
-
-        u.uSdf = sdfTex;
-        u.uUvFromWorld = uUvFromWorld;
-
-        if (u.uSdfScaleOff instanceof Float32Array && u.uSdfScaleOff.length >= 4 && uSdfScaleOff4) {
-          u.uSdfScaleOff[0] = uSdfScaleOff4[0];
-          u.uSdfScaleOff[1] = uSdfScaleOff4[1];
-          u.uSdfScaleOff[2] = uSdfScaleOff4[2];
-          u.uSdfScaleOff[3] = uSdfScaleOff4[3];
-        } else if ("uSdfScaleOff" in u) {
-          u.uSdfScaleOff = uSdfScaleOff;
-        }
-        if ("uSdfDecode" in u) u.uSdfDecode = uSdfScaleOff;
-
-        u.uSdfTexel = uSdfTexel;
-        if ("uSdfInsideMax" in u) u.uSdfInsideMax = insideMax;
-
+      _bindRegionEdges(u, geometry);
+      if (geometry.mode >= 0) {
         const raw = Math.max(0, Number(f.options?.fadePercent) || 0);
-        const fadeFrac = raw > 1 ? Math.min(1, raw / 100) : Math.min(1, raw);
-        if ("uFadePct" in u) u.uFadePct = fadeFrac;
-        if ("uUsePct" in u) u.uUsePct = 1.0;
-        if ("uFadeWorld" in u) u.uFadeWorld = 0.0;
-
-        u.uEdges = uEdgesArray;
-        u.uEdgeCount = fastPoly ? edgeCount : 0;
-        u.uSmoothKWorld = Math.max(2.0 * worldPerCss, 1e-6);
-      } else if (analytic) {
-        u.uCenter = new Float32Array([analytic.center.x, analytic.center.y]);
-        u.uHalfSize = new Float32Array([analytic.half.x, analytic.half.y]);
-        u.uRotation = analytic.rotation || 0.0;
-
-        const raw = Math.max(0, Number(f.options?.fadePercent) || 0);
-        const fadeFrac = raw > 1 ? Math.min(1, raw / 100) : Math.min(1, raw);
-        if ("uFadePct" in u) u.uFadePct = fadeFrac;
-        if ("uUsePct" in u) u.uUsePct = "uFadePct" in u ? 1.0 : 0.0;
+        if ("uFadePct" in u) u.uFadePct = raw > 1 ? Math.min(1, raw / 100) : Math.min(1, raw);
+        if ("uUsePct" in u) u.uUsePct = geometry.mode === 0 || "uFadePct" in u ? 1 : 0;
+        if (geometry.mode === 0) {
+          if ("uFadeWorld" in u) u.uFadeWorld = 0;
+          u.uSmoothKWorld = Math.max(2.0 * worldPerCss, 1e-6);
+        }
       }
 
       try {
@@ -1897,6 +1731,7 @@ export class FilterEffectsLayer extends BaseEffectsLayer {
       }
       try {
         if (f.enabled !== !!pass) f.enabled = !!pass;
+        SynchronizedDirectionRuntime.refreshSource(f);
       } catch (err) {
         logger.debug("FXMaster:", err);
       }

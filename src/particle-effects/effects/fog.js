@@ -37,7 +37,7 @@ export class FogParticleEffect extends DefaultRectangleSpawnMixin(FXMasterPartic
       decimals: 2,
     };
 
-    params.synchronizedDirection = this.synchronizedDirectionParameter;
+    params.synchronizedDirection = { ...this.synchronizedDirectionParameter, value: true };
     return params;
   }
 

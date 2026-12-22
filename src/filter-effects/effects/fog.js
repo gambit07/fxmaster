@@ -144,7 +144,7 @@ export class FogFilter extends FXMasterFilterEffectMixin(FXMasterProgramFilter) 
 
     this._speed = typeof this._speed === "number" ? this._speed : 1.0;
     this._direction = typeof this._direction === "number" ? this._direction : 0;
-    this._synchronizedDirection = false;
+    this._synchronizedDirection = fogFilterOptionEnabled(this.options.synchronizedDirection);
     this._fogTokenTrailsEnabled = false;
     this._fogTrailWidth = 1.1;
     this._fogTrailStrength = 0.85;
@@ -180,6 +180,23 @@ export class FogFilter extends FXMasterFilterEffectMixin(FXMasterProgramFilter) 
         value: { value: "#000000", apply: false },
         skipInitialAnimation: true,
       },
+      synchronizedDirection: {
+        label: "FXMASTER.Params.SynchronizedDirection",
+        type: "checkbox",
+        value: true,
+        tooltip: "FXMASTER.ParamTooltips.SynchronizedDirection",
+      },
+      direction: {
+        label: "FXMASTER.Params.Direction",
+        type: "range",
+        min: 0,
+        value: 0,
+        max: 360,
+        step: 5,
+        decimals: 0,
+        compassDirection: true,
+        skipInitialAnimation: true,
+      },
       dimensions: {
         label: "FXMASTER.Params.Scale",
         type: "range",
@@ -197,23 +214,6 @@ export class FogFilter extends FXMasterFilterEffectMixin(FXMasterProgramFilter) 
         step: 0.1,
         value: 0.5,
         skipInitialAnimation: true,
-      },
-      direction: {
-        label: "FXMASTER.Params.Direction",
-        type: "range",
-        min: 0,
-        value: 0,
-        max: 360,
-        step: 5,
-        decimals: 0,
-        compassDirection: true,
-        skipInitialAnimation: true,
-      },
-      synchronizedDirection: {
-        label: "FXMASTER.Params.SynchronizedDirection",
-        type: "checkbox",
-        value: false,
-        tooltip: "FXMASTER.ParamTooltips.SynchronizedDirection",
       },
       density: {
         label: "FXMASTER.Params.Opacity",

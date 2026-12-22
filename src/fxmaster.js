@@ -1,3 +1,7 @@
+import { createEffectContactResolver } from "./common/effect-contact.js";
+import { RegionBrushHistory, brushStrokeId } from "./filter-effects/region-brush-history.js";
+import { SmoothDirectionRandomizer } from "./common/direction-randomization.js";
+import { getSceneFilterSuppressionIds } from "./common/effect-stack.js";
 import { FXMasterProgramFilter } from "./filter-effects/effect-program.js";
 import { particleRuntime } from "./particle-effects/runtime.js";
 import { collectActiveEffectDefinitions } from "./common/effect-activation.js";
@@ -17,6 +21,14 @@ import {
   particleBackgroundMonotonicNow,
   particleBackgroundNow,
 } from "./particle-effects/backgrounds/background-state.js";
+import {
+  ParticleEffectsRegionBehaviorConfig,
+  SuppressSceneParticlesRegionBehaviorConfig,
+} from "./particle-effects/particle-effects-region-config.js";
+import {
+  FilterEffectsRegionBehaviorConfig,
+  SuppressSceneFiltersRegionBehaviorConfig,
+} from "./filter-effects/filter-effects-region-config.js";
 import { ParticleRegionBehaviorType } from "./particle-effects/particle-effects-region-behavior.js";
 import { DefaultRectangleSpawnMixin } from "./particle-effects/mixins/default-rectangle-spawn.js";
 import { FXMasterParticleEffect } from "./particle-effects/effect.js";
@@ -24,11 +36,7 @@ import { SuppressSceneParticlesBehaviorType } from "./particle-effects/suppress-
 import { FilterEffectsSceneManager } from "./filter-effects/filter-effects-scene-manager.js";
 import { FilterEffectsLayer } from "./filter-effects/filter-effects-layer.js";
 import { FilterRegionBehaviorType } from "./filter-effects/filter-effects-region-behavior.js";
-import {
-  FILTER_PRESENTATION_PASSES,
-  FILTER_PRESENTATION_PASS_VALUES,
-  FXMasterFilterEffectMixin,
-} from "./filter-effects/mixins/filter.js";
+import { FXMasterFilterEffectMixin } from "./filter-effects/mixins/filter.js";
 import { SuppressSceneFiltersBehaviorType } from "./filter-effects/suppress-scene-filters-region-behavior.js";
 import { SpecialEffectsLayer } from "./special-effects/special-effects-layer.js";
 import customVertex2D from "./filter-effects/shaders/custom-vertex-2d.vert";
@@ -101,11 +109,11 @@ CONFIG.fxmaster.customVertex2D = customVertex2D;
 CONFIG.fxmaster.FXMasterFilterEffectMixin = FXMasterFilterEffectMixin;
 CONFIG.fxmaster.FXMasterProgramFilter = FXMasterProgramFilter;
 CONFIG.fxmaster.prepareFilterShaderSources = prepareFilterShaderSources;
-CONFIG.fxmaster.filterPresentationPasses = FILTER_PRESENTATION_PASSES;
-CONFIG.fxmaster.filterPresentationPassValues = FILTER_PRESENTATION_PASS_VALUES;
 CONFIG.fxmaster.regionWorldBoundsAligned = regionWorldBoundsAligned;
 CONFIG.fxmaster.regionWorldBounds = regionWorldBounds;
 CONFIG.fxmaster.regionContainsPoint = regionContainsPoint;
+CONFIG.fxmaster.createEffectContactResolver = createEffectContactResolver;
+CONFIG.fxmaster.getSceneFilterSuppressionIds = getSceneFilterSuppressionIds;
 CONFIG.fxmaster.getRegionElevationWindow = getRegionElevationWindow;
 CONFIG.fxmaster.inRangeElev = inRangeElev;
 CONFIG.fxmaster.getDocumentLevelsSet = getDocumentLevelsSet;
@@ -132,6 +140,9 @@ CONFIG.fxmaster.normalizeEffectOptionsForStorageFromLegacy = normalizeEffectOpti
 CONFIG.fxmaster.compressNormalizedRangeValue = compressNormalizedRangeValue;
 CONFIG.fxmaster.expandNormalizedRangeValue = expandNormalizedRangeValue;
 CONFIG.fxmaster.scaleNormalizedStoredRangeValue = scaleNormalizedStoredRangeValue;
+CONFIG.fxmaster.SmoothDirectionRandomizer = SmoothDirectionRandomizer;
+CONFIG.fxmaster.RegionBrushHistory = RegionBrushHistory;
+CONFIG.fxmaster.brushStrokeId = brushStrokeId;
 CONFIG.fxmaster.SynchronizedDirectionRuntime = SynchronizedDirectionRuntime;
 CONFIG.fxmaster.registerSynchronizedDirectionSource =
   SynchronizedDirectionRuntime.registerSource.bind(SynchronizedDirectionRuntime);
@@ -153,38 +164,54 @@ CONFIG.fxmaster.SpecialEffectsLayer = SpecialEffectsLayer;
 CONFIG.fxmaster.getGlobalEffectsCompositor = () => GlobalEffectsCompositor.instance;
 CONFIG.fxmaster.resolveWeatherEffectConfigLabel = resolveWeatherEffectConfigLabel;
 
-const PARTICLE_REGION_BEHAVIOR_TYPE = `${packageId}.particleEffectsRegion`;
-const FILTER_REGION_BEHAVIOR_TYPE = `${packageId}.filterEffectsRegion`;
-const SUPPRESS_SCENE_FILTERS_REGION_BEHAVIOR_TYPE = `${packageId}.suppressSceneFilters`;
-const SUPPRESS_SCENE_PARTICLES_REGION_BEHAVIOR_TYPE = `${packageId}.suppressSceneParticles`;
-
+/** Register each Region behavior and its default sheet before Foundry resolves sheet preferences. */
 function registerRegionBehaviorTypes() {
-  const config = CONFIG?.RegionBehavior ?? null;
-  if (!config?.dataModels) return false;
+  const config = CONFIG.RegionBehavior;
+  const register = (name, model, sheet, icon, label, hint) => {
+    const type = `${packageId}.${name}`;
+    config.dataModels[type] = model;
+    config.typeIcons[type] = icon;
+    config.typeLabels[type] = label;
+    if (config.typeHints) config.typeHints[type] = hint;
+    foundry.applications.apps.DocumentSheetConfig.registerSheet(config.documentClass, packageId, sheet, {
+      types: [type],
+      label,
+      makeDefault: true,
+    });
+  };
 
-  config.dataModels[PARTICLE_REGION_BEHAVIOR_TYPE] = ParticleRegionBehaviorType;
-  config.dataModels[FILTER_REGION_BEHAVIOR_TYPE] = FilterRegionBehaviorType;
-  config.dataModels[SUPPRESS_SCENE_FILTERS_REGION_BEHAVIOR_TYPE] = SuppressSceneFiltersBehaviorType;
-  config.dataModels[SUPPRESS_SCENE_PARTICLES_REGION_BEHAVIOR_TYPE] = SuppressSceneParticlesBehaviorType;
-
-  if (config.typeIcons) {
-    config.typeIcons[PARTICLE_REGION_BEHAVIOR_TYPE] = "fas fa-hat-wizard";
-    config.typeIcons[FILTER_REGION_BEHAVIOR_TYPE] = "fas fa-filter";
-    config.typeIcons[SUPPRESS_SCENE_FILTERS_REGION_BEHAVIOR_TYPE] = "fas fa-ban";
-    config.typeIcons[SUPPRESS_SCENE_PARTICLES_REGION_BEHAVIOR_TYPE] = "fas fa-cloud-slash";
-  }
-
-  if (config.typeLabels) {
-    config.typeLabels[PARTICLE_REGION_BEHAVIOR_TYPE] =
-      "FXMASTER.Regions.BehaviorNames.ParticleEffectRegionBehaviorName";
-    config.typeLabels[FILTER_REGION_BEHAVIOR_TYPE] = "FXMASTER.Regions.BehaviorNames.FilterEffectRegionBehaviorName";
-    config.typeLabels[SUPPRESS_SCENE_FILTERS_REGION_BEHAVIOR_TYPE] =
-      "FXMASTER.Regions.BehaviorNames.SuppressSceneFiltersRegionBehaviorName";
-    config.typeLabels[SUPPRESS_SCENE_PARTICLES_REGION_BEHAVIOR_TYPE] =
-      "FXMASTER.Regions.BehaviorNames.SuppressSceneParticlesRegionBehaviorName";
-  }
-
-  return true;
+  register(
+    "particleEffectsRegion",
+    ParticleRegionBehaviorType,
+    ParticleEffectsRegionBehaviorConfig,
+    "fas fa-hat-wizard",
+    "FXMASTER.Regions.BehaviorNames.ParticleEffectRegionBehaviorName",
+    "FXMASTER.Regions.BehaviorHints.ParticleEffects",
+  );
+  register(
+    "filterEffectsRegion",
+    FilterRegionBehaviorType,
+    FilterEffectsRegionBehaviorConfig,
+    "fas fa-filter",
+    "FXMASTER.Regions.BehaviorNames.FilterEffectRegionBehaviorName",
+    "FXMASTER.Regions.BehaviorHints.FilterEffects",
+  );
+  register(
+    "suppressSceneFilters",
+    SuppressSceneFiltersBehaviorType,
+    SuppressSceneFiltersRegionBehaviorConfig,
+    "fas fa-ban",
+    "FXMASTER.Regions.BehaviorNames.SuppressSceneFiltersRegionBehaviorName",
+    "FXMASTER.Regions.BehaviorHints.SuppressSceneFilters",
+  );
+  register(
+    "suppressSceneParticles",
+    SuppressSceneParticlesBehaviorType,
+    SuppressSceneParticlesRegionBehaviorConfig,
+    "fas fa-cloud-slash",
+    "FXMASTER.Regions.BehaviorNames.SuppressSceneParticlesRegionBehaviorName",
+    "FXMASTER.Regions.BehaviorHints.SuppressSceneParticles",
+  );
 }
 
 /**

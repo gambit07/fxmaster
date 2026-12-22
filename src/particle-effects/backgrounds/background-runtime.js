@@ -159,8 +159,20 @@ export class BackgroundProgressClock {
   }
 }
 
-/** Share procedural surface camera hooks and stop behavior. */
+const TOP_DOWN_PAN_SETTLE_MS = 145;
+const TOP_DOWN_ZOOM_SETTLE_MS = 360;
+const TOP_DOWN_RECENTER_FADE_MS = 500;
+const TOP_DOWN_CAMERA_PAN_THRESHOLD_PX = 0.35;
+const TOP_DOWN_CAMERA_ZOOM_THRESHOLD = 0.0006;
+const TOP_DOWN_FOCUS_EPSILON_GRID = 0.04;
+const TOP_DOWN_RADIUS_EPSILON_GRID = 0.004;
+
+/** Handle camera changes, top-down crossfades, and cleanup for procedural rain and snowstorms. */
 export class ProceduralSurfaceRuntime {
+  _topDownTransitionStart = null;
+  _topDownRecenterAfter = 0;
+  _topDownDeadzoneLastUpdate = 0;
+
   _registerCanvasPanHook() {
     if (this._hasScopedContext() || this._canvasPanHookId !== undefined || !globalThis.Hooks?.on) return;
     this._canvasPanHookId = Hooks.on("canvasPan", () => {
@@ -194,13 +206,80 @@ export class ProceduralSurfaceRuntime {
     if (this.displayObject) this.displayObject.renderable = false;
   }
 
-  /** Queue a stable top-down field recenter. */
-  _queueTopDownRecenter(target, now, settleMs) {
-    this._topDownPendingFocusGrid = copyPoint(target.anchorGrid, this._topDownPendingFocusGrid);
-    this._topDownRecenterAfter = Math.max(
-      Number(this._topDownRecenterAfter) || 0,
-      now + Math.max(0, Number(settleMs) || 0),
-    );
+  /** Fade between complete moving fields, keeping only the latest camera target during an active fade. */
+  _updateTopDownField(target, now, cameraChange) {
+    const uniforms = this._uniforms;
+    const currentField = uniforms.uTopDownCurrentField;
+    const zoomActive =
+      cameraChange.zoom > TOP_DOWN_CAMERA_ZOOM_THRESHOLD || cameraChange.zoomPixels > TOP_DOWN_CAMERA_PAN_THRESHOLD_PX;
+    if (!this._viewInitialized || this._hasScopedContext()) {
+      let radius = this._resolveTopDownDeadzoneGrid(target);
+      if (this._viewInitialized) {
+        const current = currentField[2];
+        const elapsed = clamp(now - this._topDownDeadzoneLastUpdate, 0, 1000, 0);
+        const blend = 1 - Math.exp(-elapsed / (zoomActive ? 520 : 300));
+        if (Math.abs(radius - current) > TOP_DOWN_RADIUS_EPSILON_GRID) {
+          radius = current + (radius - current) * blend;
+        }
+      }
+      this._topDownDeadzoneLastUpdate = now;
+      currentField[0] = target.anchorGrid.x;
+      currentField[1] = target.anchorGrid.y;
+      currentField[2] = radius;
+      uniforms.uTopDownPreviousField.set(currentField);
+      uniforms.uTopDownBlend = 1;
+      this._topDownTransitionStart = null;
+      this._topDownRecenterAfter = 0;
+      return;
+    }
+
+    if (this._topDownTransitionStart !== null) {
+      const t = clamp((now - this._topDownTransitionStart) / TOP_DOWN_RECENTER_FADE_MS, 0, 1);
+      uniforms.uTopDownBlend = t * t * (3 - 2 * t);
+      if (t >= 1) this._topDownTransitionStart = null;
+    }
+
+    if (zoomActive || cameraChange.pan > TOP_DOWN_CAMERA_PAN_THRESHOLD_PX || this._cameraChangePending) {
+      const settleMs = zoomActive ? TOP_DOWN_ZOOM_SETTLE_MS : TOP_DOWN_PAN_SETTLE_MS;
+      this._topDownRecenterAfter = Math.max(this._topDownRecenterAfter, now + settleMs);
+      return;
+    }
+    if (this._topDownTransitionStart !== null || now < this._topDownRecenterAfter) return;
+
+    const { x, y } = target.anchorGrid;
+    const radius = this._resolveTopDownDeadzoneGrid(target);
+    const moved = Math.hypot(x - currentField[0], y - currentField[1]) > TOP_DOWN_FOCUS_EPSILON_GRID;
+    const resized = Math.abs(radius - currentField[2]) > TOP_DOWN_RADIUS_EPSILON_GRID;
+    if (!moved && !resized) return;
+
+    uniforms.uTopDownPreviousField.set(currentField);
+    currentField[0] = x;
+    currentField[1] = y;
+    currentField[2] = radius;
+    uniforms.uTopDownBlend = 0;
+    this._topDownTransitionStart = now;
+  }
+
+  /** Resolve the clear area around the center of a top-down field in grid units. */
+  _resolveTopDownDeadzoneGrid(target) {
+    const gridSize = Math.max(1, Number(this.bounds?.gridSize) || 100);
+    let radiusGrid = clamp(Number(this._baseDeadzoneGrid) || 0.75, 0.25, 10.5, 0.75);
+
+    try {
+      const radiusPixels = Number(
+        this.owner?.getTopDownDeadzoneRadius?.(this.bounds?.source, {
+          visibleMinGrid: target?.visibleMinGrid,
+          screenGridSize: target?.screenGridSize,
+          cssW: target?.cssW,
+          cssH: target?.cssH,
+        }),
+      );
+      if (Number.isFinite(radiusPixels) && radiusPixels > 0) radiusGrid = radiusPixels / gridSize;
+    } catch (err) {
+      logger.debug("FXMaster:", err);
+    }
+
+    return clamp(radiusGrid, 0.25, 10.5, 0.75);
   }
 
   /** Release procedural weather resources after stopping their ticker. */
@@ -229,12 +308,4 @@ export class ProceduralSurfaceRuntime {
 /** Resolve procedural weather bounds and retain the dimension source. */
 export function resolveProceduralDimensions(source) {
   return resolveDimensions(source, { includeSource: true });
-}
-
-/** Copy a finite point while retaining an explicit fallback. */
-export function copyPoint(point, fallback = { x: 0, y: 0 }) {
-  return {
-    x: finiteOr(point?.x, finiteOr(fallback?.x, 0)),
-    y: finiteOr(point?.y, finiteOr(fallback?.y, 0)),
-  };
 }

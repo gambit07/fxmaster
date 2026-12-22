@@ -1,6 +1,7 @@
 import { logger } from "../logger.js";
 import { clampRange } from "../utils/math.js";
 import { hasOwn, isPlainObject } from "../utils/object.js";
+import { MAX_RANDOM_SWING_DEGREES } from "./direction-randomization.js";
 
 /**
  * Normalize effect parameter definitions so core and extension effects expose consistent render-order controls and public scalar ranges.
@@ -160,7 +161,11 @@ export function rangeInputConfig(parameter, stored) {
   let value = raw;
   let preserveStored = false;
 
-  if (parameter.displayInGridSpaces && internal) {
+  if (parameter.displayDegreeMax) {
+    bounds = { min: 0, max: parameter.displayDegreeMax, step: 1 };
+    value = Math.round(clampRange(raw ?? parameter.value, 0, 1, parameter.value) * bounds.max);
+    preserveStored = true;
+  } else if (parameter.displayInGridSpaces && internal) {
     bounds = internal;
     const size = expandNormalizedRangeValue(parameter, raw ?? parameter.value);
     const steps = Math.round((size - bounds.min) / bounds.step);
@@ -182,6 +187,7 @@ export function rangeInputConfig(parameter, stored) {
 
   const config = { min: bounds.min, max: bounds.max, step: bounds.step, value };
   if (preserveStored) config.dataset = { fxmStoredRange: String(raw ?? "") };
+  if (parameter.displayDegreeMax) config.dataset.fxmLabelOutput = "degrees";
   return config;
 }
 
@@ -192,6 +198,7 @@ export function storedRangeInputValue(parameter, input, value) {
 
   const stored = prior === "" ? null : Number(prior);
   if (!input.dataset.fxmRangeEdited && Number(value) === rangeInputConfig(parameter, stored).value) return stored;
+  if (parameter.displayDegreeMax) return clampRange(value / parameter.displayDegreeMax, 0, 1, parameter.value);
   return parameter.displayInGridSpaces ? compressNormalizedRangeValue(parameter, value) : value;
 }
 
@@ -203,6 +210,11 @@ export function storedRangeInputValue(parameter, input, value) {
  * @returns {object}
  */
 function normalizeRangeParameter(key, parameter) {
+  /** Display the full arc for the random range and the one-way angle for a single turn. */
+  if (parameter?.type === "range" && parameter.min === 0 && parameter.max === 1) {
+    if (key === "directionRandomization") return { ...parameter, displayDegreeMax: 2 * MAX_RANDOM_SWING_DEGREES };
+    if (key === "directionRandomizationRadius") return { ...parameter, displayDegreeMax: MAX_RANDOM_SWING_DEGREES };
+  }
   if (!shouldNormalizeRangeParameter(key, parameter)) return parameter;
 
   const internalMin = Number(parameter.min);
@@ -345,12 +357,10 @@ export function scaleNormalizedStoredRangeValue(effectDefinition, key, value, mu
 }
 
 /**
- * Build the standard render-order parameters for a given effect kind.
- *
- * @param {"particle"|"filter"} kind
+ * Build the shared render-order parameters for particles and filters.
  * @returns {{belowTokens: object, belowTiles: object, belowForeground: object, levels: object, darknessActivationEnabled: object, darknessActivationRange: object}}
  */
-function getRenderOrderParameters(_kind) {
+function getRenderOrderParameters() {
   return {
     belowTokens: {
       label: "FXMASTER.Params.BelowTokens",
@@ -416,160 +426,117 @@ function resolveStaticDescriptor(target, key) {
   return null;
 }
 
-/**
- * Insert missing render-order parameters in a consistent order.
- *
- * @param {"particle"|"filter"} kind
- * @param {object|null|undefined} source
- * @param {string} group
- * @returns {object}
- */
+const PLACEMENT_KEYS = ["belowTokens", "belowTiles", "belowForeground", "levels"];
+const PARTICLE_MOVEMENT_KEYS = [
+  "topDown",
+  "rotationStrength",
+  "orbit",
+  "orbitDirection",
+  "orbitDistance",
+  "directionalMovement",
+  "synchronizedDirection",
+  "direction",
+  "spread",
+  "spawnMode",
+  "lateralMovement",
+];
+
+/** Keep shared controls together while preserving the declared order of effect-specific sections. */
+function orderParameters(kind, parameters) {
+  const ordered = {};
+  const append = (keys) => {
+    for (const key of keys) {
+      if (Object.hasOwn(parameters, key)) ordered[key] = parameters[key];
+    }
+  };
+  const keys = Object.keys(parameters);
+  append(PLACEMENT_KEYS);
+  if (!parameters.palette) {
+    for (const key of keys) {
+      const field = parameters[key];
+      if (field?.type === "color" && !field.showWhen && !field.hideWhen) ordered[key] = field;
+    }
+  }
+  append(["soundFxEnabled", "soundFxManualSoundIds"]);
+  if (
+    kind === "particle" &&
+    (parameters.directionalMovement || (parameters.direction && parameters.synchronizedDirection))
+  ) {
+    append(PARTICLE_MOVEMENT_KEYS);
+  }
+
+  const footer = new Set();
+  const section = (toggle, prefix, ...first) => {
+    if (!Object.hasOwn(parameters, toggle)) return;
+    footer.add(toggle);
+    for (const key of first) footer.add(key);
+    for (const key of keys) {
+      if (key.startsWith(prefix)) footer.add(key);
+    }
+  };
+  section("splash", "splash");
+  section("dropShadow", "shadow");
+  section("tokenTrailsEnabled", "tokenTrail", "bobStationaryTokens");
+  section("tokenAvoidance", "tokenAvoidance", "tokenAvoidanceAtRest", "tokenAvoidanceDispositions");
+  footer.add("regionBoundaryAvoidance");
+  section("burnTokens", "burnToken");
+  section("backgroundSweepEnabled", "backgroundSweep");
+  section("backgroundEnabled", "background");
+  footer.add("darknessActivationEnabled");
+  footer.add("darknessActivationRange");
+
+  for (const key of keys) {
+    if (!footer.has(key) && !Object.hasOwn(ordered, key)) ordered[key] = parameters[key];
+  }
+  append(footer);
+  return ordered;
+}
+
+/** Normalize ranges and supply the shared parameters for a particle or filter definition. */
 function normalizeParameterMap(kind, source, group) {
-  const parameters = source && typeof source === "object" ? source : {};
-  const defaults = getRenderOrderParameters(kind);
-  const leadingOrder = ["belowTokens", "belowTiles", "belowForeground", "levels"];
-  const trailingOrder = ["aboveDarkness", "darknessActivationEnabled", "darknessActivationRange"];
-  const hasBackgroundToggle = Object.hasOwn(parameters, "backgroundEnabled");
-  const backgroundOrder = hasBackgroundToggle
-    ? [
-        "backgroundEnabled",
-        ...Object.keys(parameters).filter((key) => key !== "backgroundEnabled" && key.startsWith("background")),
-      ]
-    : [];
-  const hasSoundFxToggle = Object.hasOwn(parameters, "soundFxEnabled");
-  const soundFxOrder = hasSoundFxToggle ? ["soundFxEnabled", "soundFxManualSoundIds"] : [];
-  const hasTokenTrailsToggle = Object.hasOwn(parameters, "tokenTrailsEnabled");
-  const tokenTrailsOrder = hasTokenTrailsToggle
-    ? [
-        "tokenTrailsEnabled",
-        ...(Object.hasOwn(parameters, "bobStationaryTokens") ? ["bobStationaryTokens"] : []),
-        ...Object.keys(parameters).filter((key) => key !== "tokenTrailsEnabled" && key.startsWith("tokenTrail")),
-      ]
-    : [];
-  const hasTokenAvoidanceToggle = Object.hasOwn(parameters, "tokenAvoidance");
-  const hasTokenAvoidanceDispositions = Object.hasOwn(parameters, "tokenAvoidanceDispositions");
-  const tokenAvoidanceOrder = hasTokenAvoidanceToggle
-    ? [
-        "tokenAvoidance",
-        "tokenAvoidanceDispositions",
-        ...Object.keys(parameters).filter(
-          (key) => key !== "tokenAvoidance" && key !== "tokenAvoidanceDispositions" && key.startsWith("tokenAvoidance"),
-        ),
-      ]
-    : [];
-  const hasBurnTokensToggle = Object.hasOwn(parameters, "burnTokens");
-  const burnTokensOrder = hasBurnTokensToggle
-    ? ["burnTokens", ...Object.keys(parameters).filter((key) => key !== "burnTokens" && key.startsWith("burnToken"))]
-    : [];
-  const directionOrder = ["directionalMovement", "direction", "synchronizedDirection", "spread", "spawnMode"].filter(
-    (key) => Object.hasOwn(parameters, key),
-  );
-  const specialOrder = new Set([
-    ...leadingOrder,
-    ...soundFxOrder,
-    ...directionOrder,
-    ...backgroundOrder,
-    ...tokenTrailsOrder,
-    ...tokenAvoidanceOrder,
-    ...burnTokensOrder,
-    ...trailingOrder,
-  ]);
-
-  const normalized = {};
-  const hasTintParameter = Object.hasOwn(parameters, "tint") || Object.hasOwn(parameters, "color");
-  let insertedSoundFx = false;
-  let insertedDirection = false;
-  const insertSoundFx = () => {
-    if (insertedSoundFx) return;
-    insertedSoundFx = true;
-    for (const key of soundFxOrder) {
-      if (Object.hasOwn(parameters, key)) normalized[key] = normalizeRangeParameter(key, parameters[key]);
-      else {
-        normalized[key] = {
-          label: "FXMASTER.Params.SoundFxManualSoundIds",
-          tooltip: "FXMASTER.ParamTooltips.SoundFxManualSoundIds",
-          type: "multi-select",
-          value: [],
-          allowEmpty: true,
-          showWhen: { soundFxEnabled: true },
-        };
-      }
-    }
-  };
-
-  const insertDirection = () => {
-    if (insertedDirection) return;
-    insertedDirection = true;
-    for (const key of directionOrder) normalized[key] = normalizeRangeParameter(key, parameters[key]);
-  };
-
-  for (const key of leadingOrder) {
-    if (Object.hasOwn(parameters, key)) normalized[key] = normalizeRangeParameter(key, parameters[key]);
-    else normalized[key] = defaults[key];
+  const parameters = getRenderOrderParameters();
+  if (source && typeof source === "object") {
+    for (const [key, value] of Object.entries(source)) parameters[key] = normalizeRangeParameter(key, value);
   }
-
-  for (const [key, value] of Object.entries(parameters)) {
-    if (specialOrder.has(key)) continue;
-    if (key === "scale") insertDirection();
-    if (!hasTintParameter && value?.type === "checkbox") insertSoundFx();
-    normalized[key] = normalizeRangeParameter(key, value);
-    if (key === "tint" || key === "color") insertSoundFx();
+  if (Object.hasOwn(parameters, "soundFxEnabled") && !Object.hasOwn(parameters, "soundFxManualSoundIds")) {
+    parameters.soundFxManualSoundIds = {
+      label: "FXMASTER.Params.SoundFxManualSoundIds",
+      tooltip: "FXMASTER.ParamTooltips.SoundFxManualSoundIds",
+      type: "multi-select",
+      value: [],
+      allowEmpty: true,
+      showWhen: { soundFxEnabled: true },
+    };
   }
-
-  insertSoundFx();
-  insertDirection();
-
-  for (const key of backgroundOrder) {
-    normalized[key] = normalizeRangeParameter(key, parameters[key]);
+  if (Object.hasOwn(parameters, "tokenAvoidance") && !Object.hasOwn(parameters, "tokenAvoidanceDispositions")) {
+    parameters.tokenAvoidanceDispositions = {
+      label: "FXMASTER.Params.TokenAvoidanceDispositions",
+      tooltip: "FXMASTER.ParamTooltips.TokenAvoidanceDispositions",
+      type: "multi-select",
+      options: {
+        friendly: "TOKEN.DISPOSITION.FRIENDLY",
+        neutral: "TOKEN.DISPOSITION.NEUTRAL",
+        hostile: "TOKEN.DISPOSITION.HOSTILE",
+        secret: "TOKEN.DISPOSITION.SECRET",
+      },
+      value: ["friendly", "neutral", "hostile", "secret"],
+      allowEmpty: false,
+      showWhen: { tokenAvoidance: true },
+      ...(parameters.tokenAvoidance?.hideWhen ? { hideWhen: parameters.tokenAvoidance.hideWhen } : {}),
+    };
   }
-
-  for (const key of tokenTrailsOrder) {
-    normalized[key] = normalizeRangeParameter(key, parameters[key]);
-  }
-
-  for (const key of tokenAvoidanceOrder) {
-    if (key === "tokenAvoidanceDispositions" && !hasTokenAvoidanceDispositions) {
-      normalized[key] = {
-        label: "FXMASTER.Params.TokenAvoidanceDispositions",
-        tooltip: "FXMASTER.ParamTooltips.TokenAvoidanceDispositions",
-        type: "multi-select",
-        options: {
-          friendly: "TOKEN.DISPOSITION.FRIENDLY",
-          neutral: "TOKEN.DISPOSITION.NEUTRAL",
-          hostile: "TOKEN.DISPOSITION.HOSTILE",
-          secret: "TOKEN.DISPOSITION.SECRET",
-        },
-        value: ["friendly", "neutral", "hostile", "secret"],
-        allowEmpty: false,
-        showWhen: { tokenAvoidance: true },
-        ...(parameters.tokenAvoidance?.hideWhen ? { hideWhen: parameters.tokenAvoidance.hideWhen } : {}),
-      };
-      continue;
-    }
-    normalized[key] = normalizeRangeParameter(key, parameters[key]);
-  }
-
   if (kind === "particle" && group === "animals") {
-    normalized.regionBoundaryAvoidance = {
+    parameters.regionBoundaryAvoidance = {
       label: "FXMASTER.Params.RegionBoundaryAvoidance",
       tooltip: "FXMASTER.ParamTooltips.RegionBoundaryAvoidance",
       type: "checkbox",
-      value: false,
+      value: true,
       regionOnly: true,
       hideWhen: { orbit: true },
     };
   }
 
-  for (const key of burnTokensOrder) {
-    normalized[key] = normalizeRangeParameter(key, parameters[key]);
-  }
-
-  for (const key of trailingOrder) {
-    if (Object.hasOwn(parameters, key)) normalized[key] = normalizeRangeParameter(key, parameters[key]);
-    else if (Object.hasOwn(defaults, key)) normalized[key] = defaults[key];
-  }
-
-  return normalized;
+  return orderParameters(kind, parameters);
 }
 
 /**

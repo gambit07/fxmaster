@@ -13,6 +13,7 @@
  * @module hooks
  */
 
+import { registerWindHooks } from "../filter-effects/effects/wind/wind-paint-mask.js";
 import { createHookContext } from "./context.js";
 import { registerTokenHooks } from "./token-hooks.js";
 import { registerRegionHooks } from "./region-hooks.js";
@@ -35,4 +36,5 @@ export const registerHooks = function () {
   registerRegionHooks(ctx);
   registerCanvasHooks(ctx);
   registerSceneHooks(ctx);
+  registerWindHooks();
 };

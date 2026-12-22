@@ -70,7 +70,7 @@ export const clampNonNeg = (v, def = 0) => (Number.isFinite((v = Number(v))) ? M
  * Clamp a value to be at least a minimum threshold.
  * @param {*} v
  * @param {number} [m=1e-4]
- * @param {*} def
+ * @param {*} [def]
  * @returns {number|*}
  */
 export const clampMin = (v, m = 1e-4, def) => (Number.isFinite((v = Number(v))) ? Math.max(v, m) : def);

@@ -1,6 +1,8 @@
 import { FXMasterParticleEffect } from "../../effect.js";
-import { SnowstormProceduralSurface } from "./snowstorm-procedural-surface.js";
+import { DEFAULT_SNOWSTORM_SCALE, SWEEP_DEFAULTS, SnowstormProceduralSurface } from "./snowstorm-procedural-surface.js";
 import { logger } from "../../../logger.js";
+
+const TOP_DOWN_DEADZONE_SCALE = 1.21;
 
 /**
  * A full-screen particle effect which renders heavy snow fall.
@@ -9,9 +11,7 @@ export class SnowstormParticleEffect extends FXMasterParticleEffect {
   /** @override */
   static label = "FXMASTER.Particles.Effects.Snowstorm";
 
-  /**
-   * Top-down snowstorm uses the same view-aware center coverage as top-down rain.
-   */
+  /** @override */
   static get topDownDeadzoneFactor() {
     return 0.12;
   }
@@ -25,7 +25,7 @@ export class SnowstormParticleEffect extends FXMasterParticleEffect {
   }
 
   /**
-   * Resolve the top-down center opening in scene pixels, matching top-down rain's pan/zoom-aware deadzone coverage.
+   * Resolve the clear center radius for top-down flakes and sweeping snow in scene pixels.
    *
    * @param {object} d Particle dimension object from CONFIG.fxmaster.getParticleDimensions(...)
    * @param {{visibleMinGrid?:number}} [view]
@@ -81,7 +81,7 @@ export class SnowstormParticleEffect extends FXMasterParticleEffect {
       }
     }
 
-    return radiusGrid * grid;
+    return radiusGrid * grid * TOP_DOWN_DEADZONE_SCALE;
   }
 
   /** @private */
@@ -135,13 +135,63 @@ export class SnowstormParticleEffect extends FXMasterParticleEffect {
         showWhen: { topDown: true },
         tooltip: "FXMASTER.ParamTooltips.RotationStrength",
       },
-      scale: { ...p.scale, value: 2.5 },
+      scale: { ...p.scale, value: DEFAULT_SNOWSTORM_SCALE },
       direction: { ...p.direction, showWhen: { topDown: false } },
-      synchronizedDirection: { ...this.synchronizedDirectionParameter, showWhen: { topDown: false } },
+      synchronizedDirection: { ...this.synchronizedDirectionParameter, value: true, showWhen: { topDown: false } },
       speed: { ...p.speed, min: 0.1, max: 10, value: 8, step: 0.05, decimals: 2 },
       lifetime: p.lifetime,
       density: { ...p.density, min: 0, value: 0.72, max: 2.4, step: 0.01, decimals: 2 },
       alpha: p.alpha,
+      backgroundSweepEnabled: {
+        label: "FXMASTER.Params.BackgroundSweep",
+        type: "checkbox",
+        value: SWEEP_DEFAULTS.enabled,
+        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweep",
+      },
+      backgroundSweepOpacity: {
+        label: "FXMASTER.Params.BackgroundSweepOpacity",
+        type: "range",
+        min: 0,
+        value: SWEEP_DEFAULTS.opacity,
+        max: 1,
+        step: 0.01,
+        decimals: 2,
+        showWhen: { backgroundSweepEnabled: true },
+        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweepOpacity",
+      },
+      backgroundSweepScale: {
+        label: "FXMASTER.Params.BackgroundSweepScale",
+        type: "range",
+        min: 0,
+        value: SWEEP_DEFAULTS.scale,
+        max: 1,
+        step: 0.01,
+        decimals: 2,
+        showWhen: { backgroundSweepEnabled: true },
+        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweepScale",
+      },
+      backgroundSweepSpeed: {
+        label: "FXMASTER.Params.BackgroundSweepSpeed",
+        type: "range",
+        min: 0,
+        value: SWEEP_DEFAULTS.speed,
+        max: 1,
+        step: 0.01,
+        decimals: 2,
+        showWhen: { backgroundSweepEnabled: true },
+        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweepSpeed",
+      },
+      backgroundSweepStrength: {
+        label: "FXMASTER.Params.BackgroundSweepStrength",
+        type: "range",
+        min: 0,
+        value: SWEEP_DEFAULTS.strength,
+        max: 1,
+        step: 0.01,
+        decimals: 2,
+        showWhen: { backgroundSweepEnabled: true },
+        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweepStrength",
+      },
       backgroundEnabled: {
         label: "FXMASTER.Params.Background",
         type: "checkbox",
@@ -215,57 +265,6 @@ export class SnowstormParticleEffect extends FXMasterParticleEffect {
         decimals: 2,
         showWhen: { backgroundEnabled: true },
         tooltip: "FXMASTER.ParamTooltips.BackgroundDriftScale",
-      },
-      backgroundSweepEnabled: {
-        label: "FXMASTER.Params.BackgroundSweep",
-        type: "checkbox",
-        value: true,
-        showWhen: { backgroundEnabled: true },
-        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweep",
-      },
-      backgroundSweepOpacity: {
-        label: "FXMASTER.Params.BackgroundSweepOpacity",
-        type: "range",
-        min: 0,
-        value: 0.4,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { backgroundEnabled: true, backgroundSweepEnabled: true },
-        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweepOpacity",
-      },
-      backgroundSweepScale: {
-        label: "FXMASTER.Params.BackgroundSweepScale",
-        type: "range",
-        min: 0,
-        value: 1,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { backgroundEnabled: true, backgroundSweepEnabled: true },
-        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweepScale",
-      },
-      backgroundSweepSpeed: {
-        label: "FXMASTER.Params.BackgroundSweepSpeed",
-        type: "range",
-        min: 0,
-        value: 0.8,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { backgroundEnabled: true, backgroundSweepEnabled: true },
-        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweepSpeed",
-      },
-      backgroundSweepStrength: {
-        label: "FXMASTER.Params.BackgroundSweepStrength",
-        type: "range",
-        min: 0,
-        value: 1,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { backgroundEnabled: true, backgroundSweepEnabled: true },
-        tooltip: "FXMASTER.ParamTooltips.SnowstormBackgroundSweepStrength",
       },
       backgroundTrailsEnabled: {
         label: "FXMASTER.Params.TokenTrails",

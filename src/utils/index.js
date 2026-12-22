@@ -259,7 +259,7 @@ export {
   paintDynamicRingsInto,
 } from "./masks.js";
 
-export { clearCoalesceMap, coalesceNextFrame } from "./coalesce.js";
+export { clearCoalesceMap, coalesceNextFrame, waitForAnimationFrames } from "./coalesce.js";
 
 export {
   getSceneDarknessLevel,

@@ -342,7 +342,6 @@ function _fxmValueTargetsLevelId(value, levelId) {
  *
  * @param {*} value
  * @param {Set<string>} output
- * @param {Set<object>} [seen]
  * @returns {void}
  * @private
  */

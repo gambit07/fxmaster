@@ -1524,6 +1524,12 @@ export function fxmGetRegionBehaviorEffectDefinitions(behavior, kind, { includeU
       continue;
     }
     if (Object.hasOwn(out, id)) {
+      if (kind === "filter" && definition?.options && type === out[id].type) {
+        /** Restore only declared runtime state. Editable values always come from the behavior. */
+        for (const key of db[type].storedRegionOptions ?? []) {
+          if (Object.hasOwn(definition.options, key)) out[id].options[key] = definition.options[key];
+        }
+      }
       if (kind === "particle" && definition?.state && typeof definition.state === "object") {
         out[id].state = foundry.utils.deepClone(definition.state);
       }

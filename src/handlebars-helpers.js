@@ -1,12 +1,11 @@
 import { getFxmasterTooltipDirection, getParameterTooltipText } from "./common/tooltips.js";
 export { getFxmasterTooltipDirection } from "./common/tooltips.js";
-import { getSceneLevelLabel } from "./utils/compat.js";
+import { getSceneLevelLabel, getSceneLevels } from "./utils/compat.js";
 import { ALL_LEVELS_SELECTION, packageId } from "./constants.js";
-import { getSceneLevels } from "./utils/compat.js";
 import { resolveDarknessActivationEnabled } from "./utils/darkness.js";
 import { logger } from "./logger.js";
 import { isCompassDirectionParameter } from "./common/compass-direction.js";
-import { isMinuteLabelParameter } from "./common/parameter-label-output.js";
+import { formatRangeOutputValue, parameterLabelOutput } from "./common/parameter-label-output.js";
 import { isPlacementParameter, renderPlacementToggleTrack } from "./common/placement-toggle.js";
 import { rangeInputConfig } from "./common/effect-parameter-normalization.js";
 
@@ -308,7 +307,6 @@ function isManagementParameterVisible(kind, type, paramName) {
   if (parameter?.regionOnly && parameter.type === "filter-actions") return false;
 
   if (paramName === "levels") return sceneHasMultipleLevels();
-  if (paramName === "synchronizedDirection") return isFxMasterPlusActive();
   if (paramName === "soundFxManualSoundIds") return isSoundFxManualSoundParameterVisible(kind, type);
   return isSoundFxParameterVisible(kind, type, paramName);
 }
@@ -326,14 +324,6 @@ function shouldRenderManagementParameterTitle(parameterConfig, paramName) {
   return (
     !["scene-levels", "particle-actions", "filter-actions"].includes(parameterConfig?.type) && paramName !== "levels"
   );
-}
-
-function isDirectionControlParameter(paramName) {
-  return ["direction", "flowDirection", "waveDirection"].includes(String(paramName));
-}
-
-function isFxMasterPlusActive() {
-  return !!game?.modules?.get?.("fxmaster-plus")?.active;
 }
 
 function resolveSoundFxManualEffectKindType(effectCls) {
@@ -364,34 +354,6 @@ function soundFxManualChoicesForEffect(effectCls, current, direct = null) {
   }
 }
 
-function synchronizedDirectionFormContext() {
-  const sceneId = canvas?.scene?.id ?? null;
-  return sceneId ? { scope: "scene", sceneId } : null;
-}
-
-function synchronizedDirectionControlMeta(paramName, options, tooltipsEnabled) {
-  if (!isDirectionControlParameter(paramName)) return { disabled: false, attrs: "", hidden: "" };
-  const enabled = CONFIG.fxmaster?.synchronizedDirectionOptionEnabled?.(options) ?? false;
-  if (!enabled) return { disabled: false, attrs: ' data-fxm-synchronized-direction-control="true"', hidden: "" };
-
-  const context = synchronizedDirectionFormContext();
-  const source = CONFIG.fxmaster?.getSynchronizedDirectionSourceLabel?.("", context) ?? "";
-  if (!source) return { disabled: false, attrs: ' data-fxm-synchronized-direction-control="true"', hidden: "" };
-
-  const tooltip = tooltipsEnabled
-    ? game.i18n.format("FXMASTER.ParamTooltips.SynchronizedDirectionControlledBy", { source })
-    : "";
-  const direction = getFxmasterTooltipDirection();
-  return {
-    disabled: true,
-    attrs: ` data-fxm-synchronized-direction-control="true"${buildTooltipAttributeString(
-      tooltip,
-      direction,
-    )} aria-disabled="true"`,
-    hidden: "",
-  };
-}
-
 export function registerHandlebarsHelpers() {
   Handlebars.registerHelper(
     "fxmasterParameter",
@@ -402,8 +364,6 @@ export function registerHandlebarsHelpers() {
         typeof explicitKind === "string" && typeof explicitType === "string"
           ? { kind: explicitKind, type: explicitType }
           : null;
-      if (parameterName === "synchronizedDirection" && !(CONFIG.fxmaster?.synchronizedDirectionAvailable?.() ?? false))
-        return "";
       const defaultValue = effectCls.default?.[parameterName] ?? parameterConfig.value ?? "";
       const raw = options?.[parameterName];
 
@@ -442,11 +402,8 @@ export function registerHandlebarsHelpers() {
       const compassAttrs = isCompassDirectionParameter(parameterName, parameterConfig)
         ? ' data-fxm-compass-direction="true"'
         : "";
-      const labelOutputAttrs = isMinuteLabelParameter(parameterName, parameterConfig)
-        ? ' data-fxm-label-output="minutes"'
-        : "";
-      const syncControl = synchronizedDirectionControlMeta(parameterName, options, tooltipsEnabled);
-      const disabledAttrs = syncControl.disabled ? ` disabled${syncControl.attrs}` : "";
+      const labelOutput = parameterLabelOutput(parameterName, parameterConfig);
+      const labelOutputAttrs = labelOutput ? ` data-fxm-label-output="${labelOutput}"` : "";
 
       switch (parameterConfig.type) {
         case "color": {
@@ -520,13 +477,8 @@ export function registerHandlebarsHelpers() {
             <input id="${inputId}" type="range" name="${nameBase}" value="${val}" min="${range.min}" max="${range.max}"
                    step="${
                      range.step
-                   }" data-action="updateParam"${storedAttr}${compassAttrs}${labelOutputAttrs}${disabledAttrs} aria-label="${ariaLabel}" />
-            <output class="range-value" for="${inputId}">${val}</output>
-            ${
-              syncControl.disabled
-                ? `<input type="hidden" name="${nameBase}" value="${val}" data-fxm-synchronized-direction-hidden="true" />`
-                : ""
-            }
+                   }" data-action="updateParam"${storedAttr}${compassAttrs}${labelOutputAttrs} aria-label="${ariaLabel}" />
+            <output class="range-value" for="${inputId}">${formatRangeOutputValue(labelOutput, val)}</output>
           </div>
         `;
         }
@@ -610,12 +562,9 @@ export function registerHandlebarsHelpers() {
 
         case "number": {
           const value = Handlebars.escapeExpression(String(_default));
-          const hidden = syncControl.disabled
-            ? `<input type="hidden" name="${nameBase}" value="${value}" data-fxm-synchronized-direction-hidden="true" />`
-            : "";
           return `<input id="${safeId(nameBase)}_number" type="number" name="${nameBase}" value="${value}" step="${
             parameterConfig.step ?? 1
-          }" data-action="updateParam"${compassAttrs}${labelOutputAttrs}${tipAttrs}${disabledAttrs} aria-label="${ariaLabel}" />${hidden}`;
+          }" data-action="updateParam"${compassAttrs}${labelOutputAttrs}${tipAttrs} aria-label="${ariaLabel}" />`;
         }
 
         case "number-infinity": {
@@ -634,10 +583,7 @@ export function registerHandlebarsHelpers() {
           const minAttr = Number.isFinite(Number(parameterConfig.min)) ? ` min="${Number(parameterConfig.min)}"` : "";
           const stepAttr = parameterConfig.step != null ? ` step="${parameterConfig.step}"` : "";
           const value = Handlebars.escapeExpression(formatInfinityValue(_default));
-          const hidden = syncControl.disabled
-            ? `<input type="hidden" name="${nameBase}" value="${value}" data-fxm-synchronized-direction-hidden="true" />`
-            : "";
-          return `<input id="${inputId}" class="fxmaster-input-number-infinity" type="text" inputmode="decimal" name="${nameBase}" value="${value}" placeholder="∞"${minAttr}${stepAttr} data-action="updateParam"${compassAttrs}${labelOutputAttrs}${tipAttrs}${disabledAttrs} aria-label="${ariaLabel}" />${hidden}`;
+          return `<input id="${inputId}" class="fxmaster-input-number-infinity" type="text" inputmode="decimal" name="${nameBase}" value="${value}" placeholder="∞"${minAttr}${stepAttr} data-action="updateParam"${compassAttrs}${labelOutputAttrs}${tipAttrs} aria-label="${ariaLabel}" />`;
         }
 
         case "multi-select": {

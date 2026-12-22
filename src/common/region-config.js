@@ -1,3 +1,4 @@
+import { createParameterVisibility } from "./parameter-visibility.js";
 import { DetachedWindowFitMixin } from "./detached-window-fit.js";
 import { isSoundFxParameterVisible } from "../handlebars-helpers.js";
 import { logger } from "../logger.js";
@@ -10,11 +11,13 @@ import {
   getRegionPlaceableOrDocumentAdapter,
   resolveDarknessActivationEnabled,
   fxmReadDocumentSnapshotCompat,
+  waitForAnimationFrames,
 } from "../utils.js";
 import { configureNormalizedRegionRangeInputs, configureRegionSoundScope } from "../utils/region-schema.js";
 import { configureCompassDirectionInputs, wireCompassDirectionOutputs } from "./compass-direction.js";
-import { wireMinuteLabelOutputs } from "./parameter-label-output.js";
+import { wireParameterLabelOutputs } from "./parameter-label-output.js";
 import { styleRegionEffectFields } from "./region-effect-controls.js";
+import { refreshDirectionControls } from "./direction-controls.js";
 import { wireRangeInputBehavior } from "./range-input.js";
 import { storedRangeInputValue } from "./effect-parameter-normalization.js";
 
@@ -105,14 +108,13 @@ export class CommonRegionBehaviorConfig extends DetachedWindowFitMixin(
     this._configureFilterActionInputs(rendered.form);
     this._configureMultiSelectQuickSelections(rendered.form);
     this._wireCompassDirectionOutputs(rendered.form);
-    this._wireMinuteLabelOutputs(rendered.form);
+    this._wireParameterLabelOutputs(rendered.form);
     this._fxmRangeBehaviorAbort = wireRangeInputBehavior(rendered.form);
 
     this._wireElevationGateVisibility(rendered.form);
+    styleRegionEffectFields(rendered.form, this, this.#expandedEffects);
     this._wireFxmasterConditionalVisibility(rendered.form);
     this._wireLivePreview(rendered.form);
-
-    styleRegionEffectFields(rendered.form, this, this.#expandedEffects);
     return rendered;
   }
 
@@ -136,22 +138,22 @@ export class CommonRegionBehaviorConfig extends DetachedWindowFitMixin(
   }
 
   /**
-   * Initialize live compact minute suffixes for duration fields.
+   * Initialize live duration and angle labels.
    *
    * @param {HTMLFormElement|HTMLElement|null} form
    * @returns {void}
    */
-  _wireMinuteLabelOutputs(form) {
+  _wireParameterLabelOutputs(form) {
     try {
-      this._fxmMinuteLabelAbort?.abort?.();
+      this._fxmParameterLabelAbort?.abort?.();
     } catch (err) {
       logger.debug("FXMaster:", err);
     }
 
     if (!form) return;
     const ac = new AbortController();
-    this._fxmMinuteLabelAbort = ac;
-    wireMinuteLabelOutputs(form, { signal: ac.signal });
+    this._fxmParameterLabelAbort = ac;
+    wireParameterLabelOutputs(form, { signal: ac.signal });
   }
 
   /**
@@ -342,7 +344,7 @@ export class CommonRegionBehaviorConfig extends DetachedWindowFitMixin(
       "_fxmParticleActionAbort",
       "_fxmFilterActionAbort",
       "_fxmCompassDirectionAbort",
-      "_fxmMinuteLabelAbort",
+      "_fxmParameterLabelAbort",
       "_fxmRangeBehaviorAbort",
       "_fxmMultiSelectPresetAbort",
       "_fxmConditionalVisibilityAbort",
@@ -718,7 +720,7 @@ export class CommonRegionBehaviorConfig extends DetachedWindowFitMixin(
 
     if ((action === "toggle-placement" || action === "toggle-delete-placement") && !buttonWasPressed) {
       this._applyLivePreview(form);
-      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await waitForAnimationFrames();
     }
 
     const context = {
@@ -816,7 +818,8 @@ export class CommonRegionBehaviorConfig extends DetachedWindowFitMixin(
         !name.endsWith("_enabled") &&
         !name.endsWith("_manualPlacement") &&
         name !== "system.water_flow" &&
-        name !== "system.water_followRegionPath"
+        name !== "system.lava_flowSpeed" &&
+        !name.endsWith("_followRegionPath")
       )
         return;
       if (refreshFrame != null) return;
@@ -906,7 +909,7 @@ export class CommonRegionBehaviorConfig extends DetachedWindowFitMixin(
 
     if (actionDef.livePreview || action === "paint-wind-movement" || action === "erase-wind-movement") {
       this._applyLivePreview(form);
-      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await waitForAnimationFrames();
     }
 
     if (!this.rendered || this.#submitting) return;
@@ -1276,42 +1279,6 @@ export class CommonRegionBehaviorConfig extends DetachedWindowFitMixin(
       return el.value ?? el.getAttribute?.("value");
     };
 
-    const looseEquals = (actual, expected) => {
-      if (typeof expected === "boolean") {
-        if (typeof actual === "string") return (actual === "true") === expected;
-        return !!actual === expected;
-      }
-      if (typeof expected === "number") {
-        const n = Number(actual);
-        if (!Number.isFinite(n)) return false;
-        return n === expected;
-      }
-      if (Array.isArray(expected)) {
-        if (!Array.isArray(actual)) return false;
-        return expected.length === actual.length && expected.every((v) => actual.includes(v));
-      }
-      return actual === expected;
-    };
-
-    const evalCond = (cond, type) => {
-      if (!cond) return true;
-      if (Array.isArray(cond)) return cond.some((entry) => evalCond(entry, type));
-      if (typeof cond === "function") {
-        try {
-          return !!cond({ get: (k) => readValue(findControl(`${type}_${k}`)) });
-        } catch {
-          return true;
-        }
-      }
-      if (typeof cond === "object") {
-        return Object.entries(cond).every(([k, expected]) => {
-          const actual = readValue(findControl(`${type}_${k}`));
-          return looseEquals(actual, expected);
-        });
-      }
-      return true;
-    };
-
     for (const source of sources) {
       for (const [type, cls] of Object.entries(source?.defs ?? {})) {
         const params = cls?.parameters;
@@ -1341,22 +1308,25 @@ export class CommonRegionBehaviorConfig extends DetachedWindowFitMixin(
       }
     }
 
-    if (!rules.length) return;
+    const region = this.document.parent;
+    const context = { scope: "region", regionId: region.id, sceneId: region.parent.id };
+    const refresh = () => refreshDirectionControls(form, context);
+    const sourceHook = Hooks.on("fxmasterSynchronizedDirectionSourceChanged", refresh);
+    ac.signal.addEventListener("abort", () => Hooks.off("fxmasterSynchronizedDirectionSourceChanged", sourceHook), {
+      once: true,
+    });
 
+    const applyVisibility = createParameterVisibility(
+      form,
+      rules,
+      (rule, key) => readValue(findControl(`${rule.type}_${key}`)),
+      (rule) =>
+        !rule.sceneOnly && isSoundFxParameterVisible(rule.kind, rule.type, rule.paramName, this.document.parent),
+    );
     const applyAll = () => {
       if (ac.signal.aborted) return;
-      const isRegionContext = true;
-      for (const r of rules) {
-        const showOk = evalCond(r.showWhen, r.type);
-        const hideOk = r.hideWhen ? evalCond(r.hideWhen, r.type) : false;
-        const regionOk = !r.regionOnly || isRegionContext;
-        const sceneOk = !r.sceneOnly || !isRegionContext;
-        const soundFxOk = isSoundFxParameterVisible(r.kind, r.type, r.paramName, this.document.parent);
-        const syncDirectionOk =
-          r.paramName !== "synchronizedDirection" || (CONFIG.fxmaster?.synchronizedDirectionAvailable?.() ?? false);
-        const visible = showOk && !hideOk && regionOk && sceneOk && soundFxOk && syncDirectionOk;
-        for (const group of r.groups ?? []) group.style.display = visible ? "" : "none";
-      }
+      refresh();
+      applyVisibility();
     };
 
     let raf = null;

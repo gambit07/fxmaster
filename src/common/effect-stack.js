@@ -178,12 +178,12 @@ function buildFoundryGridStackRow(scene, full = true) {
     ownerLabel: scene?.name ?? game.i18n.localize("FXMASTER.Common.Unknown"),
     label,
     icon: "fas fa-border-all",
-    kindLabel: game.i18n.localize("FXMASTER.Layers.KindGrid"),
+    kindLabel: game.i18n.localize("FXMASTER.Layers.KindCore"),
     effectTypeLabel: label,
   };
 }
 
-/** Collect tile restrictions and optional native fog without modifying source documents. */
+/** Collect tile restrictions and optional native lighting and fog without modifying source documents. */
 function collectNativeStackRows(scene, full) {
   const rows = [];
   if (includeFoundryFogInFxStack()) {
@@ -201,7 +201,13 @@ function collectNativeStackRows(scene, full) {
       legacyOrder: 3000,
       discoveryIndex: -1,
       ...(full
-        ? { label, ownerLabel: scene.name, icon: "fas fa-cloud", kindLabel: label, effectTypeLabel: label }
+        ? {
+            label,
+            ownerLabel: scene.name,
+            icon: "fas fa-cloud",
+            kindLabel: game.i18n.localize("FXMASTER.Layers.KindCore"),
+            effectTypeLabel: label,
+          }
         : {}),
     });
   }
@@ -829,6 +835,18 @@ export function getOrderedEnabledEffectRows(scene = canvas?.scene ?? null) {
   const rows = sortEffectRowsInStackOrder(collectEnabledEffectRows(scene), scene);
   if (cacheKey) _orderedEffectRowsCache.set(cacheKey, _cloneRowsForConsumer(rows));
   return rows;
+}
+
+/** Collect suppressing Regions above a scene filter for world-space contact tests. */
+export function getSceneFilterSuppressionIds(effectId, scene = canvas?.scene) {
+  const target = buildSceneEffectUid("filter", effectId);
+  const ids = new Set();
+  for (const row of getOrderedEnabledEffectRenderRows(scene, { clone: false })) {
+    if (row.uid === target) break;
+    if (row.kind === "suppression" && suppressionKindAffectsPipeline(row.suppressionKind, "filters"))
+      ids.add(row.ownerId);
+  }
+  return ids;
 }
 
 /**

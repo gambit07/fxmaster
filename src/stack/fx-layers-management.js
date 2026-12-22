@@ -8,7 +8,7 @@ import {
   getNormalizedEffectStackOrder,
   setStoredEffectStack,
 } from "../common/effect-stack.js";
-import { getDocumentLevelsSet, getSceneLevels, getSelectedSceneLevelIds } from "../utils.js";
+import { getDocumentLevelsSet, getSceneLevels, getSelectedSceneLevelIds, waitForAnimationFrames } from "../utils.js";
 import { logger } from "../logger.js";
 
 /**
@@ -201,7 +201,6 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
 
       return {
         ...row,
-        isOperator: row.kind === "weather" || row.kind === "suppression",
         index,
         position: index + 1,
         canMoveUp: index > 0,
@@ -293,7 +292,7 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
     const pos = this._fxmIsDetachedHost() ? null : game.user.getFlag(packageId, "dialog-position-effectlayers");
     if (!pos) return;
 
-    await new Promise((resolve) => requestAnimationFrame(resolve));
+    await waitForAnimationFrames();
 
     const next = { top: pos.top, left: pos.left };
     if (Number.isFinite(pos.width)) next.width = pos.width;
@@ -313,7 +312,7 @@ export class FxLayersManagement extends FXMasterBaseFormV2 {
    * Persist the dialog position when the window closes.
    *
    * @param {...any} args
-   * @returns {void}
+   * @returns {Promise<void>}
    */
   async _onClose(...args) {
     this._rowEvents?.abort();

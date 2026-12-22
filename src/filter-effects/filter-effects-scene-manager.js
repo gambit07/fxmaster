@@ -483,6 +483,7 @@ export class FilterEffectsSceneManager {
           info.options && typeof info.options === "object" ? { ...info.options } : {},
           scene,
         );
+        info.options = prepareFilterOptionsForSceneStorage(info.type, info.options, { forceRestart: true });
         return [foundry.utils.randomID(), info];
       }),
     );
@@ -587,8 +588,6 @@ export class FilterEffectsSceneManager {
    * Clear any scene suppression/cutout mask uniforms from active and fading filters.
    *
    * When no suppress-scene-filters Region can affect the filters' selected Levels, compositor stack passes can use their direct Level clip and the shared scene suppression mask is unnecessary. Clearing stale uniforms keeps the live runtime from sampling an obsolete mask while avoiding a rebuild.
-   *
-   * @private
    */
   #clearSuppressMaskUniforms() {
     const filtersArr = this.#collectRuntimeFiltersScratch();
@@ -626,7 +625,6 @@ export class FilterEffectsSceneManager {
    * Bind the current scene suppression masks into uniforms for all active and fading filters. If the base mask is missing or destroyed, a synchronous refresh is attempted before binding.
    *
    * @param {{ presyncedLiveLevelState?: boolean }} [options]
-   * @private
    */
   #bindSuppressMaskUniforms({ presyncedLiveLevelState = false } = {}) {
     const filtersArr = this.#collectRuntimeFiltersScratch();
@@ -686,7 +684,6 @@ export class FilterEffectsSceneManager {
    *
    * @param {boolean} [sync=false]
    * @param {{ presyncedLiveLevelState?: boolean }} [options]
-   * @private
    */
   #applySuppressMaskToFilters(sync = false, { presyncedLiveLevelState = false } = {}) {
     const filtersArr = this.#collectRuntimeFiltersScratch();
@@ -761,7 +758,6 @@ export class FilterEffectsSceneManager {
    *
    * @param {boolean} [sync=false]
    * @param {{ presyncedLiveLevelState?: boolean }} [options]
-   * @private
    */
   #refreshSceneFilterSuppressionMasks(sync = false, { presyncedLiveLevelState = false } = {}) {
     const hasAny = Object.keys(this.filters).length > 0 || this._dyingFilters.size > 0;

@@ -5,6 +5,8 @@ import { packageId, MAX_EDGES } from "../../constants.js";
 import { easeFunctions } from "../../ease.js";
 import { logger } from "../../logger.js";
 
+const DEFAULT_PERIOD_MS = 8000;
+
 /** Produces randomized, audio-aware, and synchronized lightning flashes. */
 export class LightningFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgramFilter) {
   /**
@@ -24,7 +26,6 @@ export class LightningFilter extends FXMasterSceneFilterEffectMixin(FXMasterProg
 
     u.brightness = typeof u.brightness === "number" ? u.brightness : 1.0;
     if (!(u.color instanceof Float32Array) || u.color.length < 3) u.color = new Float32Array([1, 1, 1]);
-    u.uPresentationPass = typeof u.uPresentationPass === "number" ? u.uPresentationPass : 0;
 
     this._tickerFn = null;
     this._driverTicker = null;
@@ -42,15 +43,6 @@ export class LightningFilter extends FXMasterSceneFilterEffectMixin(FXMasterProg
   static label = "FXMASTER.Filters.Effects.Lightning";
 
   static icon = "fas fa-bolt-lightning";
-
-  static get aboveDarknessPresentation() {
-    return {
-      option: "aboveDarkness",
-      uniform: "uPresentationPass",
-      values: { normal: 0, belowDarkness: 1, aboveDarkness: 2 },
-      blendMode: PIXI.BLEND_MODES.NORMAL,
-    };
-  }
 
   /** @returns {Record<string, object>} Configuration parameter descriptors. */
   static get parameters() {
@@ -70,7 +62,7 @@ export class LightningFilter extends FXMasterSceneFilterEffectMixin(FXMasterProg
         max: 30000,
         min: 100,
         step: 100,
-        value: 5000,
+        value: DEFAULT_PERIOD_MS,
         showWhen: { audioAware: false },
       },
       spark_duration: { label: "FXMASTER.Params.Duration", type: "range", max: 2000, min: 100, step: 5, value: 300 },
@@ -111,12 +103,6 @@ export class LightningFilter extends FXMasterSceneFilterEffectMixin(FXMasterProg
     return {
       ...base,
       ...audio,
-      aboveDarkness: {
-        label: "FXMASTER.Params.AboveDarkness",
-        type: "checkbox",
-        value: false,
-        tooltip: "FXMASTER.ParamTooltips.AboveDarkness",
-      },
     };
   }
 
@@ -290,9 +276,9 @@ export class LightningFilter extends FXMasterSceneFilterEffectMixin(FXMasterProg
   get frequency() {
     try {
       const value = Number(this.options?.frequency);
-      return Number.isFinite(value) ? Math.max(100, Math.min(30000, value)) : 5000;
+      return Number.isFinite(value) ? Math.max(100, Math.min(30000, value)) : DEFAULT_PERIOD_MS;
     } catch {
-      return 5000;
+      return DEFAULT_PERIOD_MS;
     }
   }
   /** @param {number} v Mean flash interval in milliseconds. */
@@ -300,7 +286,7 @@ export class LightningFilter extends FXMasterSceneFilterEffectMixin(FXMasterProg
     const value = Number(v);
     this.options = {
       ...(this.options ?? {}),
-      frequency: Number.isFinite(value) ? Math.max(100, Math.min(30000, value)) : 5000,
+      frequency: Number.isFinite(value) ? Math.max(100, Math.min(30000, value)) : DEFAULT_PERIOD_MS,
     };
   }
 

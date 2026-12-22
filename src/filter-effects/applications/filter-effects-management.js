@@ -1,6 +1,11 @@
 import { FXMasterBaseFormV2 } from "../../base-form.js";
 import { packageId } from "../../constants.js";
-import { prepareFilterOptionsForSceneStorage, resetFlag, updateSceneControlHighlights } from "../../utils.js";
+import {
+  prepareFilterOptionsForSceneStorage,
+  resetFlag,
+  updateSceneControlHighlights,
+  waitForAnimationFrames,
+} from "../../utils.js";
 import { logger } from "../../logger.js";
 import { getHiddenEffectsCount, openEffectsVisibilityManager } from "../../common/effects-visibility-manager.js";
 import { buildSceneEffectUid, promoteEffectStackUids } from "../../common/effect-stack.js";
@@ -230,7 +235,7 @@ export class FilterEffectsManagement extends FXMasterBaseFormV2 {
 
     const pos = this._fxmIsDetachedHost() ? null : game.user.getFlag(packageId, "dialog-position-filtereffects");
     if (pos) {
-      await new Promise((r) => requestAnimationFrame(r));
+      await waitForAnimationFrames();
 
       const liveElement = this.element;
       if (!liveElement?.isConnected) return;
@@ -371,12 +376,6 @@ export class FilterEffectsManagement extends FXMasterBaseFormV2 {
     const filterDB = CONFIG.fxmaster.filterEffects[type];
     if (!filterDB) return;
 
-    const parameterSection = control.closest(".fxmaster-filter-expand") ?? this.element;
-    const syncControl = parameterSection?.querySelector?.(`[name$="_synchronizedDirection"]`) ?? null;
-    const syncValue = syncControl?.type === "checkbox" ? syncControl.checked : syncControl?.value;
-    FXMasterBaseFormV2.refreshSynchronizedDirectionControls(parameterSection, filterDB, {
-      synchronizedDirection: syncValue,
-    });
     refreshFilterEffectControls(filterDB);
 
     const scene = canvas.scene;
@@ -392,7 +391,7 @@ export class FilterEffectsManagement extends FXMasterBaseFormV2 {
       (event?.target && !!event.target.closest?.("multi-select"));
 
     if (isMultiSelect) {
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await waitForAnimationFrames(2);
     } else {
       await new Promise(requestAnimationFrame);
     }
@@ -401,11 +400,6 @@ export class FilterEffectsManagement extends FXMasterBaseFormV2 {
     const gatheredOptions = FilterEffectsManagement.gatherFilterOptions(filterDB, this.element);
     const changedParam = parameterNameFromInputName(control.name, filterDB);
     const options = prepareFilterOptionsForSceneStorage(type, gatheredOptions, { previousOptions, changedParam });
-    FXMasterBaseFormV2.refreshSynchronizedDirectionControls(
-      control.closest(".fxmaster-filter-expand"),
-      filterDB,
-      options,
-    );
 
     const writeOptions = async ({ sceneId, type, options, refresh = false }) => {
       try {

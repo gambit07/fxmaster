@@ -1,7 +1,23 @@
-/** Create fresh orbit parameter definitions. */
-export function createOrbitParameters() {
+/**
+ * Create independent orbit controls for an effect.
+ * @param {object} [hideWhen] Condition that hides the entire group.
+ */
+export function createOrbitParameters(hideWhen) {
+  const visibility = hideWhen ? { hideWhen } : {};
   return {
-    orbit: { label: "FXMASTER.Params.Orbit", type: "checkbox", value: false },
+    orbit: { label: "FXMASTER.Params.Orbit", type: "checkbox", value: false, ...visibility },
+    orbitDirection: {
+      label: "FXMASTER.Params.OrbitDirection",
+      type: "select",
+      options: {
+        clockwise: "FXMASTER.Params.Clockwise",
+        counterclockwise: "FXMASTER.Params.Counterclockwise",
+        mixed: "FXMASTER.Params.Mixed",
+      },
+      value: "clockwise",
+      showWhen: { orbit: true },
+      ...visibility,
+    },
     orbitDistance: {
       label: "FXMASTER.Params.OrbitDistance",
       type: "range",
@@ -11,12 +27,23 @@ export function createOrbitParameters() {
       step: 0.01,
       decimals: 2,
       showWhen: { orbit: true },
+      ...visibility,
     },
   };
 }
 
+/** Construct a fresh direction synchronization control for each effect schema. */
+export function synchronizedDirectionParameter(value = false) {
+  return {
+    label: "FXMASTER.Params.SynchronizedDirection",
+    type: "checkbox",
+    value,
+    tooltip: "FXMASTER.ParamTooltips.SynchronizedDirection",
+  };
+}
+
 /** Create fresh directional movement parameter definitions. */
-export function createDirectionalMovementParameters(p) {
+export function createDirectionalMovementParameters(p, { synchronizedDirection = false, spread = 0 } = {}) {
   return {
     directionalMovement: {
       label: "FXMASTER.Params.DirectionalMovement",
@@ -25,11 +52,16 @@ export function createDirectionalMovementParameters(p) {
       hideWhen: { orbit: true },
     },
     direction: { ...p.direction, showWhen: { directionalMovement: true }, hideWhen: { orbit: true } },
+    synchronizedDirection: {
+      ...synchronizedDirectionParameter(synchronizedDirection),
+      showWhen: { directionalMovement: true },
+      hideWhen: { orbit: true },
+    },
     spread: {
       label: "FXMASTER.Params.Spread",
       type: "range",
       min: 0,
-      value: 0,
+      value: spread,
       max: 20,
       step: 1,
       decimals: 0,

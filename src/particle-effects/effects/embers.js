@@ -1,3 +1,4 @@
+import { createOrbitParameters } from "../parameter-builders.js";
 import { FXMasterParticleEffect } from "../effect.js";
 import { withSteppedGradientColor } from "../mixins/with-stepped-gradient-color.js";
 
@@ -41,17 +42,7 @@ export class EmbersParticleEffect extends FXMasterParticleEffect {
       soundFxEnabled: p.soundFxEnabled,
       tint: { ...p.tint, value: { ...p.tint.value, value: "#f77300" } },
       topDown: { label: "FXMASTER.Params.TopDown", type: "checkbox", value: false, hideWhen: { orbit: true } },
-      orbit: { label: "FXMASTER.Params.Orbit", type: "checkbox", value: false, hideWhen: { topDown: true } },
-      orbitDistance: {
-        label: "FXMASTER.Params.OrbitDistance",
-        type: "range",
-        min: 0,
-        value: 0.5,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { orbit: true },
-      },
+      ...createOrbitParameters({ topDown: true }),
       scale: p.scale,
       directionalMovement: {
         label: "FXMASTER.Params.DirectionalMovement",
@@ -66,6 +57,7 @@ export class EmbersParticleEffect extends FXMasterParticleEffect {
       },
       synchronizedDirection: {
         ...this.synchronizedDirectionParameter,
+        value: true,
         showWhen: { directionalMovement: true },
         hideWhen: hideEmbersDirectionalControls,
       },

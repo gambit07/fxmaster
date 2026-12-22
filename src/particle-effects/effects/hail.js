@@ -50,7 +50,7 @@ export class HailParticleEffect extends FXMasterParticleEffect {
       topDown: { label: "FXMASTER.Params.TopDown", type: "checkbox", value: false },
       scale: p.scale,
       direction: { ...p.direction, showWhen: { topDown: false } },
-      synchronizedDirection: { ...this.synchronizedDirectionParameter, showWhen: { topDown: false } },
+      synchronizedDirection: { ...this.synchronizedDirectionParameter, value: true, showWhen: { topDown: false } },
       speed: { ...p.speed, min: 0.1, value: 1, max: 10, step: 0.05, decimals: 2 },
       lifetime: p.lifetime,
       density: { ...p.density, min: 0.05, value: 0.6, max: 2, step: 0.05, decimals: 2 },

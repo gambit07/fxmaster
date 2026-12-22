@@ -1,6 +1,7 @@
 import { FXMasterBaseFormV2 } from "../base-form.js";
 import { packageId } from "../constants.js";
 import { logger } from "../logger.js";
+import { waitForAnimationFrames } from "../utils/coalesce.js";
 
 /**
  * @typedef {"particle" | "filter"} EffectVisibilityKind
@@ -99,7 +100,7 @@ export class EffectsVisibilityManagerApp extends FXMasterBaseFormV2 {
   async _onRender(...args) {
     await super._onRender(...args);
 
-    await new Promise((r) => requestAnimationFrame(r));
+    await waitForAnimationFrames();
 
     try {
       this.setPosition({ height: getVisibilityManagerHeight() });

@@ -28,7 +28,7 @@ export class EaglesParticleEffect extends FXMasterParticleEffect {
       tint: p.tint,
       ...createOrbitParameters(),
       ...this.shadowParameters,
-      ...createDirectionalMovementParameters(p),
+      ...createDirectionalMovementParameters(p, { synchronizedDirection: true, spread: 5 }),
       scale: p.scale,
       speed: p.speed,
       lifetime: p.lifetime,

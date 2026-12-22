@@ -19,6 +19,11 @@ const FALLBACK_TEXEL = 1 / 256;
  * - Uses a repeating displacement map with animated offset for motion.
  */
 export class UnderwaterFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgramFilter) {
+  #previousCenter;
+  #screenPoint = new PIXI.Point();
+  #panX = 0;
+  #panY = 0;
+
   /**
    * Construct an UnderwaterFilter, initialize map/region uniforms and defaults.
    * @param {object} [options={}] - Initial filter options.
@@ -44,16 +49,12 @@ export class UnderwaterFilter extends FXMasterSceneFilterEffectMixin(FXMasterPro
     }
     u.mapSampler = tex;
     u.mapScale = u.mapScale || new Float32Array([6.0, 6.0]);
-    u.mapRepeat = u.mapRepeat || new Float32Array([1.0, 1.0]);
     u.mapTexel = u.mapTexel || new Float32Array([FALLBACK_TEXEL, FALLBACK_TEXEL]);
     this._phaseX = 0.0;
-    this._phaseY = 0.0;
-    u.mapOffset = u.mapOffset || new Float32Array([u.mapTexel[0] * 0.5, u.mapTexel[1] * 0.5]);
+    u.mapOffset = new Float32Array(2);
 
     u.tokenSampler = u.tokenSampler || PIXI.Texture.EMPTY;
     u.hasTokenMask = typeof u.hasTokenMask === "number" ? u.hasTokenMask : 0.0;
-    u.mapWorldPeriod = u.mapWorldPeriod || new Float32Array([1000.0, 1000.0]);
-    u.sceneRect = u.sceneRect || new Float32Array([0, 0, 1, 1]);
 
     const setTexel = () => {
       try {
@@ -61,7 +62,6 @@ export class UnderwaterFilter extends FXMasterSceneFilterEffectMixin(FXMasterPro
         const h = tex.baseTexture.realHeight | 0;
         if (w && h) {
           u.mapTexel = new Float32Array([1 / w, 1 / h]);
-          this.#syncOffsetFromPhase();
         }
       } catch (err) {
         logger.debug("FXMaster:", err);
@@ -94,7 +94,15 @@ export class UnderwaterFilter extends FXMasterSceneFilterEffectMixin(FXMasterPro
       belowTiles: { label: "FXMASTER.Params.BelowTiles", type: "checkbox", value: false },
       soundFxEnabled: { label: "FXMASTER.Params.SoundFxEnabled", type: "checkbox", value: false },
       speed: { label: "FXMASTER.Params.Speed", type: "range", min: 0.0, max: 200.0, step: 1.0, value: 30.0 },
-      scale: { label: "FXMASTER.Params.Scale", type: "range", min: 0.0, max: 32.0, step: 0.5, value: 6.0 },
+      scale: {
+        label: "FXMASTER.Params.Scale",
+        tooltip: "FXMASTER.ParamTooltips.UnderwaterScale",
+        type: "range",
+        min: 0,
+        max: 32,
+        step: 0.5,
+        value: 6,
+      },
     };
   }
 
@@ -141,15 +149,8 @@ export class UnderwaterFilter extends FXMasterSceneFilterEffectMixin(FXMasterPro
 
     if (!this._uwTick) {
       this._uwTick = this.addFilterTicker((deltaMS) => {
-        const context = this.__fxmFilterContext ?? null;
-        const r = context?.renderer ?? canvas?.app?.renderer;
-        const wCSS = Math.max(1, Number(context?.width) || r?.screen?.width | 0);
-        const dt = (deltaMS ?? 16.6) / 1000.0;
-
-        const stepX = ((this._speed || 0) * dt) / wCSS;
-        this._phaseX = (this._phaseX + stepX) % 1;
-
-        this.#syncOffsetFromPhase();
+        const width = this.__fxmFilterContext?.width ?? canvas?.app?.renderer?.screen?.width;
+        if (width > 0) this._phaseX = (this._phaseX + (this._speed * deltaMS) / (1000 * width)) % 1;
       });
     }
     return this;
@@ -170,22 +171,20 @@ export class UnderwaterFilter extends FXMasterSceneFilterEffectMixin(FXMasterPro
     });
   }
 
-  /**
-   * Sync the displacement texture offset from the current phase, accounting for half-texel padding and wrap-safe ranges.
-   * @private
-   */
-  #syncOffsetFromPhase() {
-    const u = this.uniforms;
-    const hx = (u.mapTexel?.[0] ?? FALLBACK_TEXEL) * 0.5;
-    const hy = (u.mapTexel?.[1] ?? FALLBACK_TEXEL) * 0.5;
-    const rx = Math.max(1e-6, 1 - 2 * hx);
-    const ry = Math.max(1e-6, 1 - 2 * hy);
-
-    const px = this._phaseX - Math.floor(this._phaseX);
-    const py = this._phaseY - Math.floor(this._phaseY);
-
-    if (!(u.mapOffset instanceof Float32Array) || u.mapOffset.length < 2) u.mapOffset = new Float32Array(2);
-    u.mapOffset[0] = hx + px * rx;
-    u.mapOffset[1] = hy + py * ry;
+  /** Project the previous view center into the current frame so a centered zoom adds no pan. */
+  syncCssToWorld(matrix) {
+    super.syncCssToWorld(matrix);
+    const { viewSize, camFrac, mapOffset, mapTexel } = this.uniforms;
+    const x = viewSize[0] * 0.5 - camFrac[0];
+    const y = viewSize[1] * 0.5 - camFrac[1];
+    if (this.#previousCenter) {
+      matrix.applyInverse(this.#previousCenter, this.#screenPoint);
+      this.#panX = (this.#panX + (x - this.#screenPoint.x) / viewSize[0]) % 1;
+      this.#panY = (this.#panY + (y - this.#screenPoint.y) / viewSize[1]) % 1;
+    }
+    this.#screenPoint.set(x, y);
+    this.#previousCenter = matrix.apply(this.#screenPoint, this.#previousCenter);
+    mapOffset[0] = mapTexel[0] * 0.5 + this._phaseX + this.#panX;
+    mapOffset[1] = mapTexel[1] * 0.5 + this.#panY;
   }
 }

@@ -33,7 +33,7 @@ export class BatsParticleEffect extends DefaultRectangleSpawnMixin(FXMasterParti
       tint: p.tint,
       ...createOrbitParameters(),
       ...this.shadowParameters,
-      ...createDirectionalMovementParameters(p),
+      ...createDirectionalMovementParameters(p, { synchronizedDirection: true, spread: 12 }),
       scale: p.scale,
       speed: p.speed,
       lifetime: p.lifetime,

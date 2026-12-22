@@ -13,6 +13,7 @@ function optionValue(value, fallback = undefined) {
 }
 
 function finiteNumber(value) {
+  if (value == null || value === "") return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
@@ -37,12 +38,8 @@ function activeSceneContext() {
 }
 
 function entryContext(entry) {
-  const explicit = entry?.context ?? null;
-  if (explicit && typeof explicit === "object") return explicit;
-  const instance = entry?.instance ?? null;
-  const runtime =
-    instance?.__fxmRuntimeContext ?? instance?.__fxmParticleContext ?? instance?.options?.__fxmParticleContext ?? null;
-  return runtime && typeof runtime === "object" ? runtime : activeSceneContext();
+  const instance = entry.instance;
+  return instance.__fxmRuntimeContext ?? entry.context ?? instance.__fxmParticleContext ?? activeSceneContext();
 }
 
 function optionsContext(options = null) {
@@ -53,36 +50,32 @@ function optionsContext(options = null) {
   return activeSceneContext();
 }
 
-function sameContext(sourceContext, requestedContext) {
-  if (!requestedContext || typeof requestedContext !== "object") return true;
-  const src = sourceContext && typeof sourceContext === "object" ? sourceContext : activeSceneContext();
-  const reqScene = requestedContext.sceneId ?? activeSceneContext()?.sceneId ?? null;
-  const srcScene = src?.sceneId ?? activeSceneContext()?.sceneId ?? null;
-  if (reqScene && srcScene && reqScene !== srcScene) return false;
-
-  const reqScope = String(requestedContext.scope ?? "scene");
-  const srcScope = String(src?.scope ?? "scene");
-  if (reqScope === "region") {
-    if (srcScope !== "region") return false;
-    const reqRegion = requestedContext.regionId ?? null;
-    const srcRegion = src?.regionId ?? null;
-    if (reqRegion && srcRegion && reqRegion !== srcRegion) return false;
-    return true;
+/** Scene sources reach every region. Local sources and isolated previews never escape their scope. */
+function sourceScope(source, requested) {
+  if (source?.viewer || requested?.viewer) {
+    if (!source?.viewer || !requested?.viewer) return 0;
+    const renderer = source.filterContext?.renderer ?? source.renderer;
+    return renderer && renderer === (requested.filterContext?.renderer ?? requested.renderer) ? 1 : 0;
   }
-
-  if (reqScope === "scene") return srcScope === "scene";
-  return true;
+  const sceneId = globalThis.canvas?.scene?.id;
+  if ((source?.sceneId ?? sceneId) !== (requested?.sceneId ?? sceneId)) return 0;
+  if (source?.scope === "region" || source?.regionId) {
+    return source.regionId && source.regionId === requested?.regionId ? 2 : 0;
+  }
+  return 1;
 }
 
 function readSourceDirection(entry) {
   if (!entry) return null;
   const instance = entry.instance;
-  if (!instance || instance.destroyed) return null;
+  if (!instance || instance.destroyed || instance.enabled === false || instance.__fxmRegionGatePass === false)
+    return null;
+  if (instance.__fxmFilterContext && !entryContext(entry)?.viewer) return null;
 
   let value = null;
   try {
     if (typeof entry.getDirection === "function") value = entry.getDirection(instance);
-    else if (Number.isFinite(Number(instance.effectiveDirection))) value = instance.effectiveDirection;
+    else if (finiteNumber(instance.effectiveDirection) !== null) value = instance.effectiveDirection;
     else value = instance.direction;
   } catch (_err) {
     value = null;
@@ -92,16 +85,12 @@ function readSourceDirection(entry) {
   return numeric === null ? null : normalizeDirectionDegrees(numeric, 0);
 }
 
+/** Retained for integrations that check the core capability. */
 export function synchronizedDirectionAvailable() {
-  try {
-    return globalThis.game?.modules?.get?.("fxmaster-plus")?.active === true;
-  } catch (_err) {
-    return false;
-  }
+  return true;
 }
 
 export function synchronizedDirectionOptionEnabled(options = {}) {
-  if (!synchronizedDirectionAvailable()) return false;
   const raw = optionValue(options?.synchronizedDirection, false);
   if (typeof raw === "string") {
     const normalized = raw.trim().toLowerCase();
@@ -148,8 +137,14 @@ export class SynchronizedDirectionRuntime {
       registeredAt: globalThis.performance?.now?.() ?? Date.now(),
     };
     sources.set(instance, entry);
-    globalThis.Hooks?.callAll?.("fxmasterSynchronizedDirectionSourceChanged", this.activeSource);
+    this.refreshSource(instance);
     return entry;
+  }
+
+  /** Refresh open forms when elevation changes a registered source's availability. */
+  static refreshSource(instance) {
+    if (sources.has(instance))
+      globalThis.Hooks?.callAll?.("fxmasterSynchronizedDirectionSourceChanged", this.activeSource);
   }
 
   static unregisterSource(instance) {
@@ -163,24 +158,30 @@ export class SynchronizedDirectionRuntime {
   }
 
   static getActiveSource(context = null) {
-    const requestedContext = context && typeof context === "object" ? context : null;
+    if (!sources.size) return null;
+    const requested = context ?? activeSceneContext();
     let best = null;
+    let bestScope = 0;
+    let bestDirection;
+    let bestContext;
     for (const entry of sources.values()) {
-      if (!sameContext(entryContext(entry), requestedContext)) continue;
+      const current = entryContext(entry);
+      const scope = sourceScope(current, requested);
+      if (!scope || scope < bestScope) continue;
+      if (
+        scope === bestScope &&
+        best &&
+        (entry.priority < best.priority || (entry.priority === best.priority && entry.registeredAt < best.registeredAt))
+      )
+        continue;
       const direction = readSourceDirection(entry);
       if (direction === null) continue;
-      const candidate = { ...entry, context: entryContext(entry), direction };
-      if (!best) {
-        best = candidate;
-        continue;
-      }
-      if (candidate.priority > best.priority) {
-        best = candidate;
-        continue;
-      }
-      if (candidate.priority === best.priority && candidate.registeredAt > best.registeredAt) best = candidate;
+      best = entry;
+      bestScope = scope;
+      bestDirection = direction;
+      bestContext = current;
     }
-    return best;
+    return best ? { ...best, context: bestContext, direction: bestDirection } : null;
   }
 
   static getDirection(fallback = 0, context = null) {

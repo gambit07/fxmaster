@@ -67,6 +67,7 @@ import {
   fxmLinkedPlaceableFromDisplayObject,
   fxmIsCanvasLevelTexture,
   getDefinedSurfaceFootprintRegionsForLevel,
+  waitForAnimationFrames,
 } from "../utils.js";
 
 /**
@@ -1107,7 +1108,7 @@ function resolveSurfaceOwnerLevelIds(
 /**
  * Return whether a live surface has a direct, single-Level identity for one of the supplied ids. This intentionally avoids the broad elevation-window fallback used by general overlay preservation because Region-overhead masks must not let an intermediate Level capture the silhouette of a higher overlay.
  *
- * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} [surface]
+ * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} surface
  * @param {Set<string>|null|undefined} levelIds
  * @param {object|null} [context]
  * @returns {boolean}
@@ -1357,7 +1358,7 @@ function addStrictSurfaceLevelMatches(output, surface, candidateLevelIds, contex
 /**
  * Return whether a live display object resolves to one of the protected level image paths.
  *
- * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null }} [surface]
+ * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null }} surface
  * @param {Set<string>|null|undefined} protectedImagePaths
  * @param {object|null} [context]
  * @returns {boolean}
@@ -1708,7 +1709,7 @@ function tileIsActiveOnCanvasForSuppression(tile, context = null) {
 /**
  * Return whether a live surface belongs to one of the currently visible overlay Levels.
  *
- * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} [surface]
+ * @param {{ mesh?: object|null, object?: object|null, document?: foundry.abstract.Document|null, level?: object|null, elevation?: number }} surface
  * @param {any|null|undefined} targetLevel
  * @param {{ protectedLevelIds?: Set<string>|null, overlayLevels?: Array<any>|null, overlayLevelIds?: Set<string>|null, context?: object|null }} [options]
  * @returns {boolean}
@@ -3593,7 +3594,7 @@ export class SceneMaskManager {
     const run = async () => {
       try {
         for (let i = 0; i < 4; i += 1) {
-          await new Promise((resolve) => requestAnimationFrame(resolve));
+          await waitForAnimationFrames();
           if (serial !== this._deferredBelowObjectRefreshSerial) return;
           try {
             const synced = syncCanvasLiveLevelSurfaceState();

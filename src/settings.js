@@ -1,6 +1,9 @@
 import { packageId } from "./constants.js";
+import { invalidateSettingCache } from "./settings-access.js";
+import { FxLayersManagement } from "./stack/fx-layers-management.js";
 import { invalidateEffectStackCache } from "./common/effect-stack.js";
 import { fxmDocumentId } from "./utils/foundry-public.js";
+import { updateSceneControlHighlights } from "./utils/scene-effects.js";
 import { logger } from "./logger.js";
 
 const LEGACY_CLEANUP_VERSION = 1;
@@ -61,6 +64,17 @@ export function registerSettings() {
     requiresReload: false,
   });
 
+  game.settings.register(packageId, "disableControlsButtonHighlighting", {
+    name: "FXMASTER.Settings.DisableControlsButtonHighlighting",
+    hint: "FXMASTER.Settings.DisableControlsButtonHighlightingHint",
+    default: false,
+    scope: "client",
+    type: Boolean,
+    config: true,
+    requiresReload: false,
+    onChange: () => updateSceneControlHighlights(),
+  });
+
   game.settings.register(packageId, "compositeGridInFxStack", {
     name: "FXMASTER.Settings.CompositeGridInFxStack",
     hint: "FXMASTER.Settings.CompositeGridInFxStackHint",
@@ -69,7 +83,7 @@ export function registerSettings() {
     type: Boolean,
     config: true,
     requiresReload: false,
-    onChange: () => refreshCompositorGridSetting(),
+    onChange: () => refreshNativeStackRow("grid"),
   });
 
   game.settings.register(packageId, "includeFoundryFogInFxStack", {
@@ -80,7 +94,7 @@ export function registerSettings() {
     type: Boolean,
     config: true,
     requiresReload: false,
-    onChange: () => refreshCompositorFogSetting(),
+    onChange: () => refreshNativeStackRow("fog"),
   });
 
   game.settings.register(packageId, "applyRegionBehaviorsToOverheadLevels", {
@@ -358,35 +372,17 @@ class PatreonSupportMenu extends foundry.applications.api.HandlebarsApplicationM
   }
 }
 
-/**
- * Refresh compositor output after the grid-compositing setting changes.
- *
- * @returns {void}
- * @private
- */
-function refreshCompositorGridSetting() {
+/** Refresh native rows immediately, before Foundry dispatches the setting document hooks. */
+async function refreshNativeStackRow(kind) {
   try {
+    invalidateSettingCache();
     invalidateEffectStackCache();
     const compositor = CONFIG?.fxmaster?.getGlobalEffectsCompositor?.();
-    compositor?.syncGridCompositingSetting?.();
+    if (kind === "grid") compositor?.syncGridCompositingSetting?.();
+    else compositor?.syncFogCompositingSetting?.();
     compositor?.renderFrame?.();
-  } catch (err) {
-    logger.debug("FXMaster:", err);
-  }
-}
-
-/**
- * Refresh compositor output after the native fog compositing setting changes.
- *
- * @returns {void}
- * @private
- */
-function refreshCompositorFogSetting() {
-  try {
-    invalidateEffectStackCache();
-    const compositor = CONFIG?.fxmaster?.getGlobalEffectsCompositor?.();
-    compositor?.syncFogCompositingSetting?.();
-    compositor?.renderFrame?.();
+    const layers = FxLayersManagement.instance;
+    if (layers?.rendered) await layers.render(false);
   } catch (err) {
     logger.debug("FXMaster:", err);
   }

@@ -1,6 +1,6 @@
 import { FXMasterBaseFormV2 } from "../../base-form.js";
 import { packageId } from "../../constants.js";
-import { ensureSingleSceneLevelSelection, resetFlag } from "../../utils.js";
+import { ensureSingleSceneLevelSelection, resetFlag, waitForAnimationFrames } from "../../utils.js";
 import { logger } from "../../logger.js";
 import { FilterEffectsSceneManager } from "../../filter-effects/filter-effects-scene-manager.js";
 
@@ -212,7 +212,7 @@ export class ApiEffectEditor extends FXMasterBaseFormV2 {
 
     const pos = this._fxmIsDetachedHost() ? null : game.user.getFlag(packageId, this._getPositionFlagKey());
     if (pos) {
-      await new Promise((r) => requestAnimationFrame(r));
+      await waitForAnimationFrames();
 
       const element = this.element ?? null;
       if (!element || element.isConnected === false) return;
@@ -319,7 +319,7 @@ export class ApiEffectEditor extends FXMasterBaseFormV2 {
       (event?.target && !!event.target.closest?.("multi-select"));
 
     if (isMultiSelect) {
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await waitForAnimationFrames(2);
     } else {
       await new Promise(requestAnimationFrame);
     }

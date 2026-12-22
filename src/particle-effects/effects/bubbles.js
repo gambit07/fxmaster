@@ -1,3 +1,4 @@
+import { createOrbitParameters } from "../parameter-builders.js";
 import { tokenIsVisible, getTokenFootprint } from "../../utils/token-helpers.js";
 import { FXMasterParticleEffect, fxmDeltaSeconds, fxmForEachEmitterParticle, fxmGetParticleAge } from "../effect.js";
 import { DefaultRectangleSpawnMixin } from "../mixins/default-rectangle-spawn.js";
@@ -162,17 +163,7 @@ export class BubblesParticleEffect extends DefaultRectangleSpawnMixin(FXMasterPa
       soundFxEnabled: p.soundFxEnabled,
       tint: p.tint,
       topDown: { label: "FXMASTER.Params.TopDown", type: "checkbox", value: false, hideWhen: { orbit: true } },
-      orbit: { label: "FXMASTER.Params.Orbit", type: "checkbox", value: false, hideWhen: { topDown: true } },
-      orbitDistance: {
-        label: "FXMASTER.Params.OrbitDistance",
-        type: "range",
-        min: 0,
-        value: 0.5,
-        max: 1,
-        step: 0.01,
-        decimals: 2,
-        showWhen: { orbit: true },
-      },
+      ...createOrbitParameters({ topDown: true }),
       directionalMovement: {
         label: "FXMASTER.Params.DirectionalMovement",
         type: "checkbox",

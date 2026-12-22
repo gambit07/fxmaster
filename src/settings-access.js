@@ -9,6 +9,11 @@ import { packageId } from "./constants.js";
 const settingCache = new Map();
 let cacheHooksRegistered = false;
 
+/** Clear cached flags before an immediate compositor refresh or after a Foundry settings change. */
+export function invalidateSettingCache() {
+  settingCache.clear();
+}
+
 /**
  * Read a cached boolean module setting.
  *
@@ -26,11 +31,10 @@ function cachedFlag(key) {
 
   if (!cacheHooksRegistered) {
     cacheHooksRegistered = true;
-    const invalidate = () => settingCache.clear();
-    Hooks.on("updateSetting", invalidate);
-    Hooks.on("createSetting", invalidate);
-    Hooks.on("deleteSetting", invalidate);
-    Hooks.on("clientSettingChanged", invalidate);
+    Hooks.on("updateSetting", invalidateSettingCache);
+    Hooks.on("createSetting", invalidateSettingCache);
+    Hooks.on("deleteSetting", invalidateSettingCache);
+    Hooks.on("clientSettingChanged", invalidateSettingCache);
   }
 
   let value;
@@ -70,7 +74,7 @@ export function compositeGridInFxStack() {
   return cachedFlag("compositeGridInFxStack");
 }
 
-/** Return whether native fog participates in the ordered FX stack. */
+/** Return whether native lighting and fog participate in the ordered FX stack. */
 export function includeFoundryFogInFxStack() {
   return cachedFlag("includeFoundryFogInFxStack");
 }

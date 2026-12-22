@@ -38,7 +38,7 @@ export class SnowParticleEffect extends FXMasterParticleEffect {
       topDown: { label: "FXMASTER.Params.TopDown", type: "checkbox", value: false },
       scale: p.scale,
       direction: { ...p.direction, showWhen: { topDown: false } },
-      synchronizedDirection: { ...this.synchronizedDirectionParameter, showWhen: { topDown: false } },
+      synchronizedDirection: { ...this.synchronizedDirectionParameter, value: true, showWhen: { topDown: false } },
       speed: { ...p.speed, value: 0.3 },
       lifetime: p.lifetime,
       density: { ...p.density, value: 0.4 },

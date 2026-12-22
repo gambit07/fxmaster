@@ -1,6 +1,5 @@
 import { FXMasterProgramFilter } from "../../../filter-effects/effect-program.js";
 import {
-  copyPoint,
   resolveProceduralDimensions as resolveDimensions,
   stageScale,
   cssPointToWorld,
@@ -48,13 +47,11 @@ uniform float uTopDown;
 uniform float uSeed;
 uniform float uPixelRain;
 uniform float uTopDownDensityBoost;
-uniform float uDeadzoneGrid;
 uniform float uTopDownBlend;
-uniform float uTopDownPreviousSeed;
-uniform float uTopDownCurrentSeed;
+uniform float uTopDownSeed;
+uniform vec3 uTopDownPreviousField;
+uniform vec3 uTopDownCurrentField;
 uniform vec2 uDirection;
-uniform vec2 uTopDownPreviousFocusGrid;
-uniform vec2 uTopDownCurrentFocusGrid;
 uniform vec3 uColor;
 
 const float FXM_PI = 3.14159265358979323846;
@@ -193,6 +190,18 @@ vec2 sideRainLayer(
 }
 #endif
 
+vec4 shadeRain(vec2 rain, float effectiveAlpha) {
+  float bodyAlpha = (1.0 - exp(-max(0.0, rain.x) * 1.12)) * effectiveAlpha;
+  float headAlpha = (1.0 - exp(-max(0.0, rain.y) * 1.26)) * effectiveAlpha;
+  float alpha = clamp(bodyAlpha + headAlpha * 0.19, 0.0, 0.90);
+  if (alpha <= 0.0001) {
+    return vec4(0.0);
+  }
+
+  vec3 rainColor = min(vec3(1.0), uColor * (0.74 + 0.26 * bodyAlpha) + vec3(0.18) * headAlpha);
+  return vec4(rainColor * alpha, alpha);
+}
+
 #ifndef FXM_RAIN_SIDE_VIEW
 float topDownLegacyDeadzoneFade(float radius, float stopRadius) {
   float deadzone = max(0.10, stopRadius);
@@ -205,11 +214,8 @@ float topDownLegacyDeadzoneFade(float radius, float stopRadius) {
   return ramp * terminalTaper;
 }
 
-float topDownDeadzoneTransitionMask(vec2 focusGrid) {
-  return topDownLegacyDeadzoneFade(length(vRainCoord - focusGrid), uDeadzoneGrid);
-}
-
 vec2 topDownRainLayer(
+  float deadzone,
   float radius,
   float angle,
   float layer,
@@ -232,7 +238,7 @@ vec2 topDownRainLayer(
     vec2(sectorId + layer * 29.3, layer * 51.7),
     seedOffset + 93.1
   );
-  float stopRadius = uDeadzoneGrid * mix(0.90, 1.34, stopSeed);
+  float stopRadius = deadzone * mix(0.90, 1.34, stopSeed);
   float radialTravel = max(0.0, radius - stopRadius * 0.82);
   float effectiveSpacing = max(
     0.30,
@@ -338,30 +344,49 @@ vec2 topDownRainLayer(
   return vec2(mask, highlight);
 }
 
-vec2 topDownRainField(vec2 focusGrid, float seedOffset, float densityAmount, float lifetimeAmount) {
-  vec2 relative = vRainCoord - focusGrid;
+vec2 topDownRainField(vec3 field, float densityAmount, float lifetimeAmount) {
+  float seedOffset = uTopDownSeed;
+  vec2 relative = vRainCoord - field.xy;
   float radius = max(length(relative), 0.001);
   float angle = atan(relative.y, relative.x);
   vec2 rain = vec2(0.0);
-  rain += topDownRainLayer(radius, angle, 0.40, 146.0, 2.82, 0.74, 0.48, seedOffset + 47.9, densityAmount, lifetimeAmount);
-  rain += topDownRainLayer(radius, angle, 0.66, 198.0, 3.40, 0.86, 1.00, seedOffset, densityAmount, lifetimeAmount);
-  rain += topDownRainLayer(radius, angle, 0.98, 258.0, 4.34, 1.00, 0.84, seedOffset + 13.7, densityAmount, lifetimeAmount);
-  rain += topDownRainLayer(radius, angle, 1.38, 336.0, 5.52, 1.15, 0.70, seedOffset + 29.3, densityAmount, lifetimeAmount);
-  rain += topDownRainLayer(radius, angle, 1.82, 428.0, 6.84, 1.28, 0.52, seedOffset + 64.1, densityAmount, lifetimeAmount);
-  rain += topDownRainLayer(radius, angle, 2.30, 520.0, 8.28, 1.42, 0.36, seedOffset + 91.6, densityAmount, lifetimeAmount);
-  rain += topDownRainLayer(radius, angle, 2.78, 596.0, 9.80, 1.56, 0.24, seedOffset + 118.4, densityAmount, lifetimeAmount);
+  rain += topDownRainLayer(field.z, radius, angle, 0.40, 146.0, 2.82, 0.74, 0.48, seedOffset + 47.9, densityAmount, lifetimeAmount);
+  rain += topDownRainLayer(field.z, radius, angle, 0.66, 198.0, 3.40, 0.86, 1.00, seedOffset, densityAmount, lifetimeAmount);
+  rain += topDownRainLayer(field.z, radius, angle, 0.98, 258.0, 4.34, 1.00, 0.84, seedOffset + 13.7, densityAmount, lifetimeAmount);
+  rain += topDownRainLayer(field.z, radius, angle, 1.38, 336.0, 5.52, 1.15, 0.70, seedOffset + 29.3, densityAmount, lifetimeAmount);
+  rain += topDownRainLayer(field.z, radius, angle, 1.82, 428.0, 6.84, 1.28, 0.52, seedOffset + 64.1, densityAmount, lifetimeAmount);
+  rain += topDownRainLayer(field.z, radius, angle, 2.30, 520.0, 8.28, 1.42, 0.36, seedOffset + 91.6, densityAmount, lifetimeAmount);
+  rain += topDownRainLayer(field.z, radius, angle, 2.78, 596.0, 9.80, 1.56, 0.24, seedOffset + 118.4, densityAmount, lifetimeAmount);
   return rain * 1.44;
 }
 
-float topDownDeadzoneEdgeTransition(vec2 focusGrid, float focusBlend) {
-  float radius = length(vRainCoord - focusGrid);
-  float inner = max(0.10, uDeadzoneGrid * 0.88);
-  float outer = uDeadzoneGrid + max(1.10, uDeadzoneGrid * 1.26);
-  float enter = smoothstep(inner, inner + max(0.34, uDeadzoneGrid * 0.18), radius);
-  float exit = 1.0 - smoothstep(outer, outer + max(0.45, uDeadzoneGrid * 0.24), radius);
-  float band = clamp(enter * exit, 0.0, 1.0);
-  float blend = smoothstep(0.0, 1.0, clamp(focusBlend, 0.0, 1.0));
-  return mix(1.0, mix(0.40, 1.0, blend), band * (1.0 - blend));
+/** Blend premultiplied colors so overlapping drops retain their brightness. */
+vec4 topDownRain(float densityAmount, float lifetimeAmount, float effectiveAlpha) {
+  vec4 color = vec4(0.0);
+  for (int i = 0; i < 2; i++) {
+    float weight = i == 0 ? uTopDownBlend : 1.0 - uTopDownBlend;
+    if (weight > 0.0) {
+      vec3 field = i == 0 ? uTopDownCurrentField : uTopDownPreviousField;
+      color += shadeRain(topDownRainField(field, densityAmount, lifetimeAmount), effectiveAlpha) * weight;
+    }
+    if (uTopDownBlend >= 1.0) break;
+  }
+  return color;
+}
+#endif
+
+#ifndef FXM_RAIN_TOP_DOWN
+vec4 sideViewRain(float densityAmount, float lifetimeAmount, float effectiveAlpha) {
+  vec2 rain = vec2(0.0);
+  vec2 p = vRainCoord;
+  vec2 direction = uDirection / max(length(uDirection), 0.0001);
+  vec2 crossDirection = vec2(-direction.y, direction.x);
+  vec2 oriented = vec2(dot(p, crossDirection), dot(p, direction));
+  rain += sideRainLayer(oriented, 0.44, 0.18, 2.45, 0.79, 0.28, densityAmount, lifetimeAmount);
+  rain += sideRainLayer(oriented, 0.72, 0.29, 3.18, 0.89, 0.58, densityAmount, lifetimeAmount);
+  rain += sideRainLayer(oriented, 1.10, 0.44, 4.28, 1.02, 0.42, densityAmount, lifetimeAmount);
+  rain += sideRainLayer(oriented, 1.62, 0.65, 5.52, 1.16, 0.28, densityAmount, lifetimeAmount);
+  return shadeRain(rain, effectiveAlpha);
 }
 #endif
 
@@ -374,62 +399,15 @@ void main() {
   float effectiveAlpha = uAlpha * uWorldAlpha;
   float densityAmount = rainDensityAmount();
   float lifetimeAmount = rainLifetimeAmount();
-  vec2 rain = vec2(0.0);
 
 #if defined(FXM_RAIN_TOP_DOWN)
-  rain = topDownRainField(uTopDownCurrentFocusGrid, uTopDownCurrentSeed, densityAmount, lifetimeAmount);
-  float focusBlend = smoothstep(0.0, 1.0, clamp(uTopDownBlend, 0.0, 1.0));
-  if (focusBlend < 0.999) {
-    vec2 previousRain = topDownRainField(uTopDownPreviousFocusGrid, uTopDownPreviousSeed, densityAmount, lifetimeAmount);
-    float previousGap = 1.0 - topDownDeadzoneTransitionMask(uTopDownPreviousFocusGrid);
-    float currentGap = 1.0 - topDownDeadzoneTransitionMask(uTopDownCurrentFocusGrid);
-    float transitionArea = clamp(max(previousGap, currentGap) * 1.20, 0.0, 1.0);
-    rain = mix(rain, mix(previousRain, rain, focusBlend), transitionArea);
-    rain *= topDownDeadzoneEdgeTransition(uTopDownCurrentFocusGrid, focusBlend);
-  }
+  gl_FragColor = topDownRain(densityAmount, lifetimeAmount, effectiveAlpha);
 #elif defined(FXM_RAIN_SIDE_VIEW)
-  vec2 p = vRainCoord;
-  vec2 direction = uDirection / max(length(uDirection), 0.0001);
-  vec2 crossDirection = vec2(-direction.y, direction.x);
-  vec2 oriented = vec2(dot(p, crossDirection), dot(p, direction));
-  rain += sideRainLayer(oriented, 0.44, 0.18, 2.45, 0.79, 0.28, densityAmount, lifetimeAmount);
-  rain += sideRainLayer(oriented, 0.72, 0.29, 3.18, 0.89, 0.58, densityAmount, lifetimeAmount);
-  rain += sideRainLayer(oriented, 1.10, 0.44, 4.28, 1.02, 0.42, densityAmount, lifetimeAmount);
-  rain += sideRainLayer(oriented, 1.62, 0.65, 5.52, 1.16, 0.28, densityAmount, lifetimeAmount);
+  gl_FragColor = sideViewRain(densityAmount, lifetimeAmount, effectiveAlpha);
 #else
-  if (uTopDown > 0.5) {
-    rain = topDownRainField(uTopDownCurrentFocusGrid, uTopDownCurrentSeed, densityAmount, lifetimeAmount);
-    float focusBlend = smoothstep(0.0, 1.0, clamp(uTopDownBlend, 0.0, 1.0));
-    if (focusBlend < 0.999) {
-      vec2 previousRain = topDownRainField(uTopDownPreviousFocusGrid, uTopDownPreviousSeed, densityAmount, lifetimeAmount);
-      float previousGap = 1.0 - topDownDeadzoneTransitionMask(uTopDownPreviousFocusGrid);
-      float currentGap = 1.0 - topDownDeadzoneTransitionMask(uTopDownCurrentFocusGrid);
-      float transitionArea = clamp(max(previousGap, currentGap) * 1.20, 0.0, 1.0);
-      rain = mix(rain, mix(previousRain, rain, focusBlend), transitionArea);
-      rain *= topDownDeadzoneEdgeTransition(uTopDownCurrentFocusGrid, focusBlend);
-    }
-  } else {
-    vec2 p = vRainCoord;
-    vec2 direction = uDirection / max(length(uDirection), 0.0001);
-    vec2 crossDirection = vec2(-direction.y, direction.x);
-    vec2 oriented = vec2(dot(p, crossDirection), dot(p, direction));
-    rain += sideRainLayer(oriented, 0.44, 0.18, 2.45, 0.79, 0.28, densityAmount, lifetimeAmount);
-    rain += sideRainLayer(oriented, 0.72, 0.29, 3.18, 0.89, 0.58, densityAmount, lifetimeAmount);
-    rain += sideRainLayer(oriented, 1.10, 0.44, 4.28, 1.02, 0.42, densityAmount, lifetimeAmount);
-    rain += sideRainLayer(oriented, 1.62, 0.65, 5.52, 1.16, 0.28, densityAmount, lifetimeAmount);
-  }
+  if (uTopDown > 0.5) gl_FragColor = topDownRain(densityAmount, lifetimeAmount, effectiveAlpha);
+  else gl_FragColor = sideViewRain(densityAmount, lifetimeAmount, effectiveAlpha);
 #endif
-
-  float bodyAlpha = (1.0 - exp(-max(0.0, rain.x) * 1.12)) * effectiveAlpha;
-  float headAlpha = (1.0 - exp(-max(0.0, rain.y) * 1.26)) * effectiveAlpha;
-  float alpha = clamp(bodyAlpha + headAlpha * 0.19, 0.0, 0.90);
-  if (alpha <= 0.0001) {
-    gl_FragColor = vec4(0.0);
-    return;
-  }
-
-  vec3 rainColor = min(vec3(1.0), uColor * (0.74 + 0.26 * bodyAlpha) + vec3(0.18) * headAlpha);
-  gl_FragColor = vec4(rainColor * alpha, alpha);
 }
 `;
 
@@ -517,12 +495,6 @@ function createRainShader(uniforms, { topDown = false } = {}) {
 }
 
 const RAIN_BASE_SPEED_GRID_PER_SECOND = 31;
-const RAIN_TOP_DOWN_PAN_SETTLE_MS = 145;
-const RAIN_TOP_DOWN_RECENTER_FADE_MS = 210;
-const RAIN_TOP_DOWN_ZOOM_SETTLE_MS = 360;
-const RAIN_TOP_DOWN_CAMERA_PAN_THRESHOLD_PX = 0.35;
-const RAIN_TOP_DOWN_CAMERA_ZOOM_THRESHOLD = 0.0006;
-const RAIN_TOP_DOWN_FOCUS_EPSILON_GRID = 0.04;
 const RAIN_MOTION_MAX_STEP_MS = 100;
 const RAIN_MOTION_STATES = new Map();
 
@@ -629,10 +601,6 @@ function advanceMotionState(state, now) {
   return Number(state.distance) || 0;
 }
 
-function topDownFieldSeed(owner, context, serial = 0) {
-  return stableSeed(`${resolveMotionKey(owner, context)}:top-down-field:${Math.max(0, Number(serial) || 0)}`);
-}
-
 /**
  * Single-surface procedural rain renderer.
  */
@@ -658,20 +626,7 @@ export class RainProceduralSurface extends ProceduralSurfaceRuntime {
     this._lastCameraMatrix = null;
     this._viewInitialized = false;
     this._configuredTopDown = false;
-    this._topDownPreviousFocusGrid = null;
-    this._topDownCurrentFocusGrid = null;
-    this._topDownPreviousSeed = topDownFieldSeed(this.owner, this.context, 0);
-    this._topDownCurrentSeed = this._topDownPreviousSeed;
-    this._topDownBlend = 1;
-    this._topDownTransitionStart = 0;
-    this._topDownTransitionSerial = 0;
-    this._topDownTransitionActive = false;
-    this._topDownPendingFocusGrid = null;
-    this._topDownRecenterAfter = 0;
     this._baseDeadzoneGrid = 0.75;
-    this._topDownDeadzoneGrid = 0.75;
-    this._topDownPendingDeadzoneGrid = null;
-    this._topDownDeadzoneApplyAfter = 0;
     this._cameraChangePending = false;
     this._canvasPanHookId = undefined;
 
@@ -690,13 +645,11 @@ export class RainProceduralSurface extends ProceduralSurfaceRuntime {
       uSeed: stableSeed("fxmaster-rain"),
       uPixelRain: 0.01,
       uTopDownDensityBoost: 1,
-      uDeadzoneGrid: 0.75,
       uTopDownBlend: 1,
-      uTopDownPreviousSeed: this._topDownPreviousSeed,
-      uTopDownCurrentSeed: this._topDownCurrentSeed,
+      uTopDownSeed: 0,
       uDirection: new Float32Array([0.258819, 0.965926]),
-      uTopDownPreviousFocusGrid: new Float32Array([0, 0]),
-      uTopDownCurrentFocusGrid: new Float32Array([0, 0]),
+      uTopDownPreviousField: new Float32Array(3),
+      uTopDownCurrentField: new Float32Array(3),
       uColor: new Float32Array([0.73, 0.86, 0.97]),
     };
     this._shaderTopDownMode = !!unwrapOption(this.options?.topDown, false);
@@ -763,10 +716,6 @@ export class RainProceduralSurface extends ProceduralSurfaceRuntime {
 
       if (topDown !== this._configuredTopDown) {
         this._viewInitialized = false;
-        this._topDownTransitionActive = false;
-        this._topDownBlend = 1;
-        this._topDownPendingFocusGrid = null;
-        this._topDownRecenterAfter = 0;
         this._topDownMotionDistance = Number(uniforms.uTopDownMotion ?? uniforms.uMotion) || 0;
       }
       this._configuredTopDown = topDown;
@@ -823,10 +772,6 @@ export class RainProceduralSurface extends ProceduralSurfaceRuntime {
         logger.debug("FXMaster:", err);
       }
       this._baseDeadzoneGrid = clamp(deadzone / gridSize, 0.25, 10.5, 0.75);
-      this._topDownDeadzoneGrid = this._baseDeadzoneGrid;
-      this._topDownPendingDeadzoneGrid = null;
-      this._topDownDeadzoneApplyAfter = 0;
-      uniforms.uDeadzoneGrid = this._baseDeadzoneGrid;
     }
   }
 
@@ -911,130 +856,6 @@ export class RainProceduralSurface extends ProceduralSurfaceRuntime {
     };
   }
 
-  _initializeTopDownField(target, now) {
-    const focus = copyPoint(target.anchorGrid);
-    const seed = topDownFieldSeed(this.owner, this.context, this._topDownTransitionSerial);
-    this._topDownPreviousFocusGrid = copyPoint(focus);
-    this._topDownCurrentFocusGrid = copyPoint(focus);
-    this._topDownPreviousSeed = seed;
-    this._topDownCurrentSeed = seed;
-    this._topDownBlend = 1;
-    this._topDownTransitionStart = now;
-    this._topDownTransitionActive = false;
-    this._topDownPendingFocusGrid = null;
-    this._topDownRecenterAfter = 0;
-    this._topDownPendingDeadzoneGrid = null;
-    this._topDownDeadzoneApplyAfter = 0;
-  }
-
-  _snapTopDownFocus(focus, { fade = false, now = monotonicNow(this.ticker) } = {}) {
-    const resolved = copyPoint(focus);
-    const previous = this._topDownCurrentFocusGrid ?? resolved;
-    const moved = Math.hypot(resolved.x - previous.x, resolved.y - previous.y) > RAIN_TOP_DOWN_FOCUS_EPSILON_GRID;
-    const shouldFade = fade && moved;
-    this._topDownPreviousFocusGrid = shouldFade ? copyPoint(previous) : copyPoint(resolved);
-    this._topDownCurrentFocusGrid = copyPoint(resolved);
-    this._topDownPreviousSeed = this._topDownCurrentSeed;
-    this._topDownBlend = shouldFade ? 0 : 1;
-    this._topDownTransitionStart = now;
-    this._topDownTransitionActive = shouldFade;
-    this._topDownPendingFocusGrid = null;
-    this._topDownRecenterAfter = 0;
-    this._topDownPendingDeadzoneGrid = null;
-    this._topDownDeadzoneApplyAfter = 0;
-  }
-
-  _advanceTopDownRecenterFade(now) {
-    if (!this._topDownTransitionActive) return;
-    this._topDownBlend = clamp((now - this._topDownTransitionStart) / RAIN_TOP_DOWN_RECENTER_FADE_MS, 0, 1, 1);
-    if (this._topDownBlend >= 1) this._topDownTransitionActive = false;
-  }
-
-  _resolveTopDownDeadzoneGrid(target, now = null, zoomActive = false) {
-    const gridSize = Math.max(1, Number(this.bounds?.gridSize) || 100);
-    let radiusGrid = clamp(Number(this._baseDeadzoneGrid) || 0.75, 0.25, 10.5, 0.75);
-
-    try {
-      const radiusPixels = Number(
-        this.owner?.getTopDownDeadzoneRadius?.(this.bounds?.source, {
-          visibleMinGrid: target?.visibleMinGrid,
-          screenGridSize: target?.screenGridSize,
-          cssW: target?.cssW,
-          cssH: target?.cssH,
-        }),
-      );
-      if (Number.isFinite(radiusPixels) && radiusPixels > 0) radiusGrid = radiusPixels / gridSize;
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-
-    const resolved = clamp(radiusGrid, 0.25, 10.5, 0.75);
-    if (!Number.isFinite(Number(now)) || !this._viewInitialized) {
-      this._topDownDeadzoneGrid = resolved;
-      this._topDownPendingDeadzoneGrid = null;
-      this._topDownDeadzoneApplyAfter = 0;
-      return resolved;
-    }
-
-    const current = clamp(Number(this._topDownDeadzoneGrid) || resolved, 0.25, 10.5, resolved);
-    const changed = Math.abs(resolved - current) > 0.01;
-    if (zoomActive && changed) {
-      this._topDownPendingDeadzoneGrid = resolved;
-      this._topDownDeadzoneApplyAfter = Math.max(
-        Number(this._topDownDeadzoneApplyAfter) || 0,
-        now + RAIN_TOP_DOWN_ZOOM_SETTLE_MS,
-      );
-      return current;
-    }
-
-    if (this._topDownPendingDeadzoneGrid !== null) {
-      this._topDownPendingDeadzoneGrid = resolved;
-      if (now >= (Number(this._topDownDeadzoneApplyAfter) || 0)) {
-        this._topDownDeadzoneGrid = clamp(Number(this._topDownPendingDeadzoneGrid), 0.25, 10.5, resolved);
-        this._topDownPendingDeadzoneGrid = null;
-        this._topDownDeadzoneApplyAfter = 0;
-        return this._topDownDeadzoneGrid;
-      }
-      return current;
-    }
-
-    this._topDownDeadzoneGrid = resolved;
-    return resolved;
-  }
-
-  _updateTopDownField(target, now, cameraChange) {
-    if (this._hasScopedContext()) {
-      this._snapTopDownFocus(target.anchorGrid);
-      return;
-    }
-
-    const zoomActive =
-      (Number(cameraChange?.zoom) || 0) > RAIN_TOP_DOWN_CAMERA_ZOOM_THRESHOLD ||
-      (Number(cameraChange?.zoomPixels) || 0) > RAIN_TOP_DOWN_CAMERA_PAN_THRESHOLD_PX;
-    const panActive =
-      (Number(cameraChange?.pan) || 0) > RAIN_TOP_DOWN_CAMERA_PAN_THRESHOLD_PX ||
-      (!zoomActive && this._cameraChangePending);
-
-    if (zoomActive) {
-      this._queueTopDownRecenter(target, now, RAIN_TOP_DOWN_ZOOM_SETTLE_MS);
-      this._advanceTopDownRecenterFade(now);
-      return;
-    }
-
-    if (panActive) {
-      this._queueTopDownRecenter(target, now, RAIN_TOP_DOWN_PAN_SETTLE_MS);
-      this._advanceTopDownRecenterFade(now);
-      return;
-    }
-
-    if (this._topDownPendingFocusGrid && now >= (Number(this._topDownRecenterAfter) || 0)) {
-      this._snapTopDownFocus(this._topDownPendingFocusGrid, { fade: true, now });
-      return;
-    }
-
-    this._advanceTopDownRecenterFade(now);
-  }
-
   _updateViewUniforms(_deltaMs, now) {
     const uniforms = this.shader?.uniforms;
     if (!uniforms) return;
@@ -1054,17 +875,11 @@ export class RainProceduralSurface extends ProceduralSurfaceRuntime {
     }
 
     const cameraChange = cameraChangeDetails(target.matrixSnapshot, this._lastCameraMatrix, target.cssW, target.cssH);
-    const zoomActive =
-      (Number(cameraChange?.zoom) || 0) > RAIN_TOP_DOWN_CAMERA_ZOOM_THRESHOLD ||
-      (Number(cameraChange?.zoomPixels) || 0) > RAIN_TOP_DOWN_CAMERA_PAN_THRESHOLD_PX;
-    uniforms.uDeadzoneGrid = this._resolveTopDownDeadzoneGrid(target, now, zoomActive);
-
     if (!this._viewInitialized) {
-      this._initializeTopDownField(target, now);
-      this._viewInitialized = true;
-    } else {
-      this._updateTopDownField(target, now, cameraChange);
+      uniforms.uTopDownSeed = stableSeed(`${resolveMotionKey(this.owner, this.context)}:top-down-field:0`);
     }
+    this._updateTopDownField(target, now, cameraChange);
+    this._viewInitialized = true;
 
     if (this.running) {
       const motionScale = clamp(Number(target.topDownMotionScale), 0.25, 1.12, 1);
@@ -1073,15 +888,6 @@ export class RainProceduralSurface extends ProceduralSurfaceRuntime {
     }
     uniforms.uTopDownMotion = Number(this._topDownMotionDistance) || 0;
 
-    const previousFocus = this._topDownPreviousFocusGrid ?? target.anchorGrid;
-    const currentFocus = this._topDownCurrentFocusGrid ?? target.anchorGrid;
-    uniforms.uTopDownPreviousFocusGrid[0] = previousFocus.x;
-    uniforms.uTopDownPreviousFocusGrid[1] = previousFocus.y;
-    uniforms.uTopDownCurrentFocusGrid[0] = currentFocus.x;
-    uniforms.uTopDownCurrentFocusGrid[1] = currentFocus.y;
-    uniforms.uTopDownPreviousSeed = this._topDownPreviousSeed;
-    uniforms.uTopDownCurrentSeed = this._topDownCurrentSeed;
-    uniforms.uTopDownBlend = this._topDownBlend;
     this._lastCameraMatrix = target.matrixSnapshot;
     this._cameraChangePending = false;
   }

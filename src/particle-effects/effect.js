@@ -1,5 +1,7 @@
+import { createOrbitParameters, synchronizedDirectionParameter } from "./parameter-builders.js";
 import { fxmDeltaSeconds, fxmGetParticleAge, fxmForEachEmitterParticle } from "./runtime.js";
 export { fxmDeltaSeconds, fxmGetParticleAge, fxmNextParticle, fxmForEachEmitterParticle } from "./runtime.js";
+import { SynchronizedDirectionRuntime, synchronizedDirectionOptionEnabled } from "../common/synchronized-direction.js";
 import { safeResolutionForCssArea } from "../utils/viewport.js";
 import { tokenIsVisible } from "../utils/token-helpers.js";
 /**
@@ -12,7 +14,12 @@ import { tokenIsVisible } from "../utils/token-helpers.js";
  * - Includes V1-V2 option converters for scene-dimension-aware values.
  */
 
-import { geometricDirectionToScreenDegrees, legacyClockwiseDirectionToGeometric, roundToDecimals } from "../utils.js";
+import {
+  geometricDirectionToScreenDegrees,
+  geometricDirectionToScreenRadians,
+  legacyClockwiseDirectionToGeometric,
+  roundToDecimals,
+} from "../utils.js";
 import { logger } from "../logger.js";
 
 /** ------------------------------------------------------------------------- */
@@ -178,14 +185,23 @@ export function fxmSteerParticleVelocity(particle, nx, ny, t, fallbackSpeed = 0)
 
   const vx = Number(velocity.x);
   const vy = Number(velocity.y);
-  let speed = Math.hypot(Number.isFinite(vx) ? vx : 0, Number.isFinite(vy) ? vy : 0);
-  if (!(speed > 0.001)) speed = Math.max(0, Number(fallbackSpeed) || 0);
+  const length = Math.hypot(vx, vy);
+  const moving = Number.isFinite(length) && length > 0.001;
+  const speed = moving ? length : Number(fallbackSpeed);
   if (!(speed > 0.001)) return false;
 
-  const curX = Number.isFinite(vx) && Number.isFinite(vy) && Math.hypot(vx, vy) > 0.001 ? vx / Math.hypot(vx, vy) : nx;
-  const curY = Number.isFinite(vx) && Number.isFinite(vy) && Math.hypot(vx, vy) > 0.001 ? vy / Math.hypot(vx, vy) : ny;
-  const blendX = curX * (1 - t) + nx * t;
-  const blendY = curY * (1 - t) + ny * t;
+  const curX = moving ? vx / speed : nx;
+  const curY = moving ? vy / speed : ny;
+  let blendX = curX * (1 - t) + nx * t;
+  let blendY = curY * (1 - t) + ny * t;
+  if (curX * nx + curY * ny < -0.999) {
+    /** A reversal has no transverse component for linear steering. */
+    const turn = Math.atan2(curX * ny - curY * nx, curX * nx + curY * ny) * t;
+    const c = Math.cos(turn);
+    const s = Math.sin(turn);
+    blendX = curX * c - curY * s;
+    blendY = curX * s + curY * c;
+  }
   const blendLen = Math.hypot(blendX, blendY) || 1;
   const outX = (blendX / blendLen) * speed;
   const outY = (blendY / blendLen) * speed;
@@ -345,6 +361,29 @@ function fxmRetargetEmitterRotationBehaviors(emitter, targetRadians) {
   }
 }
 
+/** Rotate existing headings by the source change before Pixi advances or spawns particles. */
+function turnDirectionalParticles(emitter, delta) {
+  const c = Math.cos(delta);
+  const s = Math.sin(delta);
+  fxmForEachEmitterParticle(emitter, (p) => {
+    const velocity = p.config?.velocity;
+    if (velocity) {
+      const { x, y } = velocity;
+      velocity.x = c * x - s * y;
+      velocity.y = s * x + c * y;
+    }
+    p.rotation += delta;
+    if (Number.isFinite(p._fxmLM_baseRot)) p._fxmLM_baseRot += delta;
+    if (Number.isFinite(p._fxmLM_visRot)) p._fxmLM_visRot += delta;
+    const x = p._fxmTA_forwardX;
+    const y = p._fxmTA_forwardY;
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      p._fxmTA_forwardX = c * x - s * y;
+      p._fxmTA_forwardY = s * x + c * y;
+    }
+  });
+}
+
 /**
  * Locate the rectangle used for orbit geometry.
  *
@@ -446,6 +485,15 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     return 0;
   }
 
+  /** Shared orbit controls for particle extensions. */
+  static createOrbitParameters = createOrbitParameters;
+
+  /** Choose the angular sign once per particle lifetime in canvas coordinates. */
+  static orbitSign(mode) {
+    if (mode === "mixed") return Math.random() < 0.5 ? 1 : -1;
+    return mode === "counterclockwise" ? -1 : 1;
+  }
+
   /** Whether orbit movement rotates particles toward their path tangent. */
   static get orbitFacesTangent() {
     return true;
@@ -494,12 +542,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
 
   /** Shared direction synchronization control used by wind-driven effects. */
   static get synchronizedDirectionParameter() {
-    return {
-      label: "FXMASTER.Params.SynchronizedDirection",
-      type: "checkbox",
-      value: false,
-      tooltip: "FXMASTER.ParamTooltips.SynchronizedDirection",
-    };
+    return synchronizedDirectionParameter();
   }
 
   /** Shared optional DropShadowFilter controls used by particles that support wrapper-level shadows. */
@@ -717,8 +760,10 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
 
     this._applyScaleToConfig(options, config);
     this._applySpeedToConfig(options, config);
-    this._applyDirectionalMovementToConfig(options, config);
-    this._applyDirectionToConfig(options, config);
+    if (!fxmOptionValue(options.orbit, false)) {
+      this._applyDirectionalMovementToConfig(options, config);
+      this._applyDirectionToConfig(options, config);
+    }
     this._applyLifetimeToConfig(options, config);
     this._applyTintToConfig(options, config);
     this._applyAlphaToConfig(options, config);
@@ -1021,13 +1066,12 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
    * @param {PIXI.Container} wrapper
    * @param {PIXI.particles.Emitter} emitter
    * @param {object} config
-   * @param {{renderer?: object, strictRenderer?: boolean}} [context] Renderer and lifecycle API selection.
    * @protected
    */
-  _fxmApplyDropShadowFilter(wrapper, emitter, config, { renderer = null, strictRenderer = false } = {}) {
-    const r = renderer ?? CONFIG.fxmaster.getParticleRenderer?.(this);
-    const DropShadowCtor = strictRenderer ? PIXI.filters.DropShadowFilter : PIXI?.filters?.DropShadowFilter;
-    if (!r || (!strictRenderer && !DropShadowCtor) || !wrapper || !emitter) return;
+  _fxmApplyDropShadowFilter(wrapper, emitter, config) {
+    const r = CONFIG.fxmaster.getParticleRenderer(this);
+    const DropShadowCtor = PIXI.filters.DropShadowFilter;
+    if (!r || !DropShadowCtor || !wrapper || !emitter) return;
 
     const BASE_OFFSET = { x: 50, y: -50 };
     const baseDistance = Math.hypot(BASE_OFFSET.x, BASE_OFFSET.y) || 50;
@@ -1139,15 +1183,13 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
       updateScreenRect();
       clampShadowResolution();
     };
-    if (strictRenderer) r.on("resize", onResize);
-    else r.on?.("resize", onResize);
+    r.on?.("resize", onResize);
 
     const origDestroy = emitter.destroy?.bind(emitter);
     emitter.destroy = (...args) => {
       PIXI.Ticker.shared.remove(tick);
       try {
-        if (strictRenderer) r.off("resize", onResize);
-        else r.off?.("resize", onResize);
+        r.off?.("resize", onResize);
       } catch (err) {
         logger.debug("FXMaster:", err);
       }
@@ -1182,7 +1224,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
 
     const strength = Math.min(1, Math.max(0, Number(options?.lateralMovement?.value ?? options?.lateralMovement ?? 0)));
 
-    if (!Number.isFinite(strength) || strength <= 0.001) {
+    if (fxmOptionValue(options.orbit, false) || !Number.isFinite(strength) || strength <= 0.001) {
       emitter._fxmLateralMovementStrength = 0;
       emitter._fxmLateralMovementPreUpdate = null;
       emitter._fxmLateralMovementUpdate = null;
@@ -1190,6 +1232,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     }
 
     emitter._fxmLateralMovementStrength = strength;
+    const radialWobble = !!emitter._fxmOrbitMovementUpdate && this.constructor.orbitFacesTangent === false;
 
     const classMinPeriod = Number(this.constructor.lateralMovementPeriodMin ?? 10) || 10;
     const classMaxPeriod = Number(this.constructor.lateralMovementPeriodMax ?? 20) || 20;
@@ -1207,6 +1250,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     );
 
     emitter._fxmLateralMovementPreUpdate = () => {
+      if (radialWobble) return;
       fxmForEachEmitterParticle(emitter, (p) => {
         if (!p) return;
 
@@ -1274,17 +1318,24 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
 
         p._fxmLM_t += dt;
 
+        const t = p._fxmLM_t || 0;
+        const w1 = Math.sin((p._fxmLM_omega1 || 0) * t + (p._fxmLM_ph1 || 0)) * (p._fxmLM_a1 || 0);
+        const w2 = Math.sin((p._fxmLM_omega2 || 0) * t + (p._fxmLM_ph2 || 0)) * (p._fxmLM_a2 || 0);
+        const w = w1 + w2;
+
+        /** Apply post-orbit wobble along the radius and keep the emitter's independent spin. */
+        if (radialWobble) {
+          p.x += Math.cos(p._fxmOrbitTheta) * w;
+          p.y += Math.sin(p._fxmOrbitTheta) * w;
+          return;
+        }
+
         const baseRot = p._fxmLM_baseRot || 0;
         const cos = Math.cos(baseRot);
         const sin = Math.sin(baseRot);
 
         const nx = -sin;
         const ny = cos;
-
-        const t = p._fxmLM_t || 0;
-        const w1 = Math.sin((p._fxmLM_omega1 || 0) * t + (p._fxmLM_ph1 || 0)) * (p._fxmLM_a1 || 0);
-        const w2 = Math.sin((p._fxmLM_omega2 || 0) * t + (p._fxmLM_ph2 || 0)) * (p._fxmLM_a2 || 0);
-        const w = w1 + w2;
 
         const prevBX = typeof p._fxmLM_prevBaseX === "number" ? p._fxmLM_prevBaseX : p.x;
         const prevBY = typeof p._fxmLM_prevBaseY === "number" ? p._fxmLM_prevBaseY : p.y;
@@ -1355,10 +1406,10 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
    *
    * @param {PIXI.particles.Emitter} emitter
    * @param {object} options
-   * @param {{wrap?: boolean}} [cfg]
+   * @param {{wrap?: boolean, radialWobble?: number}} [cfg]
    * @returns {void}
    */
-  _fxmInstallOrbitMovement(emitter, options = {}, { wrap = true } = {}) {
+  _fxmInstallOrbitMovement(emitter, options = {}, { wrap = true, radialWobble = 1 } = {}) {
     if (!emitter) return;
 
     const enabled = !!fxmOptionValue(options?.orbit, false);
@@ -1368,19 +1419,34 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     }
 
     const config = emitter?._fxmOrbitConfig ?? emitter?._origConfig ?? emitter?.config ?? {};
-    const rect = fxmOrbitRectFromConfig(config);
-    const distance = fxmClampNumber(fxmOptionValue(options?.orbitDistance, 0.5), 0, 1, 0.5);
-    const radii = fxmOrbitRadii(Math.min(rect.w, rect.h), distance);
-    const grid = Math.max(1, Number(canvas?.dimensions?.size ?? 100) || 100);
+    const distance = fxmClampNumber(fxmOptionValue(options.orbitDistance, 0.5), 0, 1, 0.5);
+    let activeRect = config._activeRect;
+    let rect = fxmOrbitRectFromConfig(config);
+    let radii = fxmOrbitRadii(Math.min(rect.w, rect.h), distance);
+    const mode = fxmOptionValue(options.orbitDirection, "clockwise");
+    const dimensions = CONFIG.fxmaster.getParticleDimensions(options);
+    const grid = Math.max(1, Number(dimensions?.size) || 100);
     const speedScale = Math.max(0.05, Number(fxmOptionValue(options?.speed, 1)) || 1);
     const tangentialSpeed = (16 + 34 * Math.sqrt(speedScale)) * (grid / 100);
-    const direction = -1;
-    const facesTangent = emitter?._fxmOrbitFacesTangent !== false && config?._fxmOrbitFacesTangent !== false;
+    const avoid = fxmOptionValue(options.tokenAvoidance, false);
+    const facesTangent =
+      this.constructor.orbitFacesTangent !== false &&
+      emitter._fxmOrbitFacesTangent !== false &&
+      config._fxmOrbitFacesTangent !== false;
 
     emitter._fxmOrbitMovementUpdate = (delta) => {
       const dt = fxmDeltaSeconds(delta, emitter);
       if (!(dt > 0)) return;
 
+      /** Region bounds can become available after the emitter starts. */
+      if (config._activeRect !== activeRect) {
+        activeRect = config._activeRect;
+        rect = fxmOrbitRectFromConfig(config);
+        radii = fxmOrbitRadii(Math.min(rect.w, rect.h), distance);
+      }
+      const centerX = rect.x + rect.w * 0.5;
+      const centerY = rect.y + rect.h * 0.5;
+      const recovery = avoid ? Math.exp(-2.4 * dt) : 0;
       fxmForEachEmitterParticle(emitter, (particle) => {
         if (!particle) return;
 
@@ -1397,38 +1463,53 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
           const u = Math.random();
           const radius = Math.sqrt(u * (radii.max * radii.max - radii.min * radii.min) + radii.min * radii.min);
           particle._fxmOrbitTheta = theta;
-          particle._fxmOrbitRadius = radius;
+          particle._fxmOrbitRadiusScale = radius / radii.max;
           particle._fxmOrbitOmegaScale = 0.82 + Math.random() * 0.36;
           particle._fxmOrbitRadialPhase = Math.random() * Math.PI * 2;
-          particle._fxmOrbitRadialScale = 0.012 + Math.random() * 0.025;
-          particle._fxmOrbitVisualRotation =
-            typeof particle.rotation === "number" ? particle.rotation : theta + direction * Math.PI * 0.5;
+          particle._fxmOrbitRadialScale = radialWobble * (0.012 + Math.random() * 0.025);
+          particle._fxmOrbitSign = this.constructor.orbitSign(mode);
+          if (avoid) {
+            const offset = (particle._fxmOrbitOffset ??= {});
+            offset.x = 0;
+            offset.y = 0;
+          }
           particle._fxmOrbitSeeded = true;
         }
 
-        const baseRadius = Math.max(1, Number(particle._fxmOrbitRadius) || (radii.min + radii.max) * 0.5);
-        const omega = (tangentialSpeed / baseRadius) * (Number(particle._fxmOrbitOmegaScale) || 1);
-        particle._fxmOrbitTheta = (Number(particle._fxmOrbitTheta) || 0) + direction * omega * dt;
+        const baseRadius = Math.max(1, radii.max * particle._fxmOrbitRadiusScale);
+        const angleStep = (particle._fxmOrbitSign * tangentialSpeed * particle._fxmOrbitOmegaScale * dt) / baseRadius;
+        particle._fxmOrbitTheta += angleStep;
 
-        const radial =
-          baseRadius *
-          (1 +
-            Math.sin((Number(particle._fxmOrbitTheta) || 0) * 0.7 + (Number(particle._fxmOrbitRadialPhase) || 0)) *
-              (Number(particle._fxmOrbitRadialScale) || 0));
-        const theta = Number(particle._fxmOrbitTheta) || 0;
-        const centerX = rect.x + rect.w * 0.5;
-        const centerY = rect.y + rect.h * 0.5;
-        particle.x = centerX + Math.cos(theta) * radial;
-        particle.y = centerY + Math.sin(theta) * radial;
+        const theta = particle._fxmOrbitTheta;
+        const phase = theta * 0.7 + particle._fxmOrbitRadialPhase;
+        const amplitude = particle._fxmOrbitRadialScale;
+        const radial = baseRadius * (1 + Math.sin(phase) * amplitude);
+        const cos = Math.cos(theta);
+        const sin = Math.sin(theta);
+        particle.x = centerX + cos * radial;
+        particle.y = centerY + sin * radial;
 
-        if (!facesTangent) return;
+        /** Include radial drift in the tangent from the first frame of each lifetime. */
+        const offset = particle._fxmOrbitOffset;
+        if (facesTangent) {
+          const slope = baseRadius * 0.7 * Math.cos(phase) * amplitude;
+          if (!offset) {
+            particle.rotation = theta + particle._fxmOrbitSign * Math.PI * 0.5 - Math.atan2(slope, radial);
+            return;
+          }
 
-        const heading = theta + direction * Math.PI * 0.5;
-        const current =
-          typeof particle._fxmOrbitVisualRotation === "number" ? particle._fxmOrbitVisualRotation : heading;
-        const next = fxmAngleLerp(current, heading, 1 - Math.exp(-8 * dt));
-        particle._fxmOrbitVisualRotation = next;
-        particle.rotation = next;
+          /** Combine tangential travel and the return from any prior token deflection. */
+          offset.dx = (cos * slope - sin * radial) * angleStep + offset.x * (recovery - 1);
+          offset.dy = (sin * slope + cos * radial) * angleStep + offset.y * (recovery - 1);
+          particle.rotation = Math.atan2(offset.dy, offset.dx);
+        }
+
+        if (offset) {
+          offset.x *= recovery;
+          offset.y *= recovery;
+          particle.x += offset.x;
+          particle.y += offset.y;
+        }
       });
     };
 
@@ -1462,8 +1543,9 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
   _fxmInstallSynchronizedDirection(emitter, options = {}, { wrap = true } = {}) {
     if (!emitter) return;
 
-    const enabled = CONFIG.fxmaster?.synchronizedDirectionOptionEnabled?.(options) ?? false;
-    if (!enabled) {
+    const enabled = synchronizedDirectionOptionEnabled(options);
+    const directional = fxmOptionValue(options.directionalMovement, true);
+    if (!enabled || !directional || fxmOptionValue(options.orbit, false) || fxmOptionValue(options.topDown, false)) {
       emitter._fxmSynchronizedDirectionUpdate = null;
       return;
     }
@@ -1471,14 +1553,48 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     const fallbackDirection = Number(fxmOptionValue(options?.direction, this.constructor.defaultDirection ?? 0));
     const fallback = Number.isFinite(fallbackDirection) ? fallbackDirection : 0;
 
+    const config = fxmEmitterConfig(emitter);
+    const updateSpawn = config?._fxmDirectionSpawn;
+    const spawn = updateSpawn ? emitter.getBehavior("spawnShape")?.shape : null;
+    const preserveSpread = options.spread !== undefined && !fxmEmitterHasMovePath(config);
+    const acceleration = emitter.getBehavior?.("moveAcceleration")?.accel;
+    const accelerationLength = acceleration ? Math.hypot(acceleration.x, acceleration.y) : 0;
+    const sourceDirection = () =>
+      SynchronizedDirectionRuntime.getActiveSource(options.__fxmParticleContext ?? options.__fxmRuntimeContext)
+        ?.direction;
+    let previousDirection = sourceDirection();
+    let resetDisplacement = false;
+
     emitter._fxmSynchronizedDirectionUpdate = (delta, phase = "after") => {
+      if (preserveSpread && phase !== "before") return;
+      const direction = sourceDirection();
+      if (direction === previousDirection && (direction === undefined || preserveSpread)) return;
       const dtRaw = fxmDeltaSeconds(delta, emitter);
       const dt = Math.min(0.06, Math.max(0, dtRaw));
       if (!(dt > 0)) return;
 
-      const direction =
-        CONFIG.fxmaster?.resolveSynchronizedDirection?.(options, fallback, options?.__fxmParticleContext) ?? fallback;
-      const screenRadians = (geometricDirectionToScreenDegrees(direction) * Math.PI) / 180;
+      /** Restore the manual emitter heading once when a source disappears, preserving each particle's spread. */
+      const screenRadians = geometricDirectionToScreenRadians(direction ?? fallback);
+      if (direction !== previousDirection) {
+        const priorHeading = geometricDirectionToScreenRadians(previousDirection ?? fallback);
+        previousDirection = direction;
+        if (spawn) updateSpawn(spawn, Math.cos(screenRadians), Math.sin(screenRadians));
+        fxmRetargetEmitterRotationBehaviors(emitter, screenRadians);
+        if (preserveSpread && screenRadians !== priorHeading) {
+          const turn = screenRadians - priorHeading;
+          turnDirectionalParticles(emitter, Math.atan2(Math.sin(turn), Math.cos(turn)));
+        }
+        if (accelerationLength > 0) {
+          acceleration.x = Math.cos(screenRadians) * accelerationLength;
+          acceleration.y = Math.sin(screenRadians) * accelerationLength;
+        }
+      }
+      if (preserveSpread) return;
+      if (direction === undefined) {
+        resetDisplacement = true;
+        return;
+      }
+
       const nx = Math.cos(screenRadians);
       const ny = Math.sin(screenRadians);
       const steer = Math.min(1, 1 - Math.exp(-7.5 * dt));
@@ -1486,12 +1602,10 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
       const grid = Math.max(1, Number(canvas?.dimensions?.size ?? 100) || 100);
       const fallbackSpeed = grid * 1.4;
       const pathBehavior = typeof emitter.getBehavior === "function" ? emitter.getBehavior("movePath") : null;
-      const config = fxmEmitterConfig(emitter);
       const steerVelocity = config?._fxmSynchronizedDirectionVelocity !== false;
       const retargetMovePath = pathBehavior && config?._fxmSynchronizedDirectionMovePath !== false;
       const retargetAfterUpdate = config?._fxmSynchronizedDirectionMovePathAfter !== false;
 
-      fxmRetargetEmitterRotationBehaviors(emitter, screenRadians);
       if (pathBehavior && !retargetMovePath) return;
       if (phase === "before" && !retargetMovePath) return;
       if (phase === "after" && retargetMovePath && !retargetAfterUpdate) return;
@@ -1504,6 +1618,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
         if (phase !== "before" && steerVelocity) {
           const velocitySteered = fxmSteerParticleVelocity(particle, nx, ny, steer, fallbackSpeed);
           if (!velocitySteered && config?._fxmSynchronizedDirectionDisplacement !== false) {
+            if (resetDisplacement) particle._fxmSyncLastPosition = null;
             fxmSteerParticleDisplacement(particle, nx, ny, steer);
           }
         }
@@ -1520,6 +1635,7 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
         if (typeof particle._fxmLM_visRot === "number")
           particle._fxmLM_visRot = fxmAngleLerp(particle._fxmLM_visRot, screenRadians, rotate);
       });
+      if (phase === "after") resetDisplacement = false;
     };
 
     if (!wrap || emitter._fxmSynchronizedDirectionWrapped) return;
@@ -1528,8 +1644,10 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
     if (wasAuto) emitter.autoUpdate = false;
 
     const origUpdate = emitter.update.bind(emitter);
-    const config = fxmEmitterConfig(emitter);
     const preUpdate =
+      preserveSpread ||
+      spawn ||
+      accelerationLength > 0 ||
       config?._fxmSynchronizedDirectionPreUpdate === true ||
       (fxmEmitterHasMovePath(config) && config?._fxmSynchronizedDirectionMovePath !== false);
     emitter._fxmSynchronizedDirectionOrigUpdate = origUpdate;
@@ -1768,6 +1886,19 @@ export class FXMasterParticleEffect extends CONFIG.fxmaster.ParticleEffectNS {
 
         const nx = forceX / force;
         const ny = forceY / force;
+        const offset = particle._fxmOrbitOffset;
+        if (offset) {
+          const step = baseSpeed * dt * Math.min(1.35, force) * 0.82;
+          const dx = nx * step;
+          const dy = ny * step;
+          offset.x += dx;
+          offset.y += dy;
+          particle.x += dx;
+          particle.y += dy;
+          if (offset.dx !== undefined) particle.rotation = Math.atan2(offset.dy + dy, offset.dx + dx);
+          return;
+        }
+
         const influence = Math.min(1.85, Math.max(0.18, force));
         let steerX = nx;
         let steerY = ny;

@@ -11,6 +11,9 @@ import {
 } from "../../utils/index.js";
 import { renderTextureMatches } from "../../utils/render-textures.js";
 
+const DEFAULT_THERMAL_STRENGTH = 0.7;
+const DEFAULT_THERMAL_CONTRAST = 0.2;
+const DEFAULT_SCANLINE_STRENGTH = 0.35;
 const INTERNAL_SPEED_MAX = 0.1;
 const INTERNAL_SPEED_DEFAULT = 0.03;
 const SPEED_RESPONSE_GAMMA = 1.0;
@@ -47,13 +50,10 @@ export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgr
     u.speedWorld = 0.0;
     u.lineWidthWorld = INTERNAL_LINE_WIDTH_DEFAULT;
     u.noiseAmt = 0.0;
-    u.scanlineStrength = 1.0;
-    u.thermalStrength = 0.0;
     u.tokenHeatSeek = 0.0;
     u.tokenHeatReady = 0.0;
     u.tokenHeatSampler = PIXI.Texture.EMPTY;
     u.uHeatUvFromWorld = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
-    u.thermalContrast = 0.0;
     u.edgeDefinition = 0.0;
     u.stripeContrast = 1.5;
     u.aaCssPx = 1.0;
@@ -62,9 +62,6 @@ export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgr
     this.speed = num(this.options?.speed, INTERNAL_SPEED_DEFAULT);
     this.lineWidth = num(this.options?.lineWidth, INTERNAL_LINE_WIDTH_DEFAULT);
     this.noise = num(this.options?.noise, 0.0);
-    this.scanlineStrength = num(this.options?.scanlineStrength, 1.0);
-    this.thermalStrength = num(this.options?.thermalStrength, 0.0);
-    this.thermalContrast = num(this.options?.thermalContrast, 0.0);
     this.edgeDefinition = num(this.options?.edgeDefinition, 0.0);
 
     this.configure(options);
@@ -112,7 +109,7 @@ export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgr
         max: 1.0,
         min: 0.0,
         step: 0.05,
-        value: 0.0,
+        value: DEFAULT_THERMAL_STRENGTH,
         tooltip: "FXMASTER.ParamTooltips.PredatorThermalStrength",
       },
       thermalContrast: {
@@ -121,7 +118,7 @@ export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgr
         max: 1.0,
         min: 0.0,
         step: 0.05,
-        value: 0.0,
+        value: DEFAULT_THERMAL_CONTRAST,
         tooltip: "FXMASTER.ParamTooltips.PredatorThermalContrast",
       },
       edgeDefinition: {
@@ -139,7 +136,7 @@ export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgr
         max: 1.0,
         min: 0.0,
         step: 0.05,
-        value: 1.0,
+        value: DEFAULT_SCANLINE_STRENGTH,
         tooltip: "FXMASTER.ParamTooltips.PredatorScanlineStrength",
       },
       noise: {
@@ -213,7 +210,7 @@ export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgr
 
   /** @param {number} value */
   set scanlineStrength(value) {
-    this.uniforms.scanlineStrength = clampRange(num(value, 1.0), 0.0, 1.0);
+    this.uniforms.scanlineStrength = clampRange(num(value, DEFAULT_SCANLINE_STRENGTH), 0.0, 1.0);
   }
 
   /** @returns {number} False-color thermal blend in [0,1]. */
@@ -223,7 +220,7 @@ export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgr
 
   /** @param {number} value */
   set thermalStrength(value) {
-    this.uniforms.thermalStrength = clampRange(num(value, 0.0), 0.0, 1.0);
+    this.uniforms.thermalStrength = clampRange(num(value, DEFAULT_THERMAL_STRENGTH), 0.0, 1.0);
   }
 
   /** @returns {number} Thermal contrast in [0,1]. */
@@ -233,7 +230,7 @@ export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgr
 
   /** @param {number} value */
   set thermalContrast(value) {
-    this.uniforms.thermalContrast = clampRange(num(value, 0.0), 0.0, 1.0);
+    this.uniforms.thermalContrast = clampRange(num(value, DEFAULT_THERMAL_CONTRAST), 0.0, 1.0);
   }
 
   /** @returns {number} Thermal edge emphasis in [0,1]. */
@@ -335,7 +332,7 @@ export class PredatorFilter extends FXMasterSceneFilterEffectMixin(FXMasterProgr
   /**
    * Stop the effect and clear its active state.
    * @param {{durationMs?:number,skipFading?:boolean}} [opts]
-   * @returns {Promise<any>|boolean} Awaitable stop result or true.
+   * @returns {Promise<boolean>} Resolves after the effect stops.
    */
   async stop({ durationMs = 3000, skipFading } = {}) {
     return this.stopWithUniformFade({

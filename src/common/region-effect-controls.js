@@ -204,6 +204,11 @@ export function styleRegionEffectFields(form, sheet, expanded) {
         panel.append(placementRow);
       }
       placementRow.append(row);
+    } else if (key === "fadePercent") {
+      const footer = panel.querySelector(
+        ':scope > :is([data-param="tokenTrailsEnabled"], [data-param="burnTokens"], [data-param="backgroundEnabled"], [data-param="darknessActivationEnabled"])',
+      );
+      panel.insertBefore(row, footer);
     } else panel.append(row);
     row.classList.add("fxmaster-param-field");
     const label = row.querySelector(":scope > label");

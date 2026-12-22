@@ -18,6 +18,7 @@ uniform vec2  viewSize;     /** CSS viewport size */
 uniform vec4  inputSize;    /** xy: input size in CSS px; zw: 1/size */
 uniform vec4  outputFrame;  /** xy: offset in CSS px;    zw: size */
 
+uniform vec4  inputClamp;
 uniform vec2  camFrac;
 
 uniform float hasMask;
@@ -33,7 +34,6 @@ uniform float strength;     /** 0..1 overall effect strength */
 /** -------- Displacement map -------- */
 uniform sampler2D mapSampler;
 uniform vec2      mapScale;   /** displacement in pixels (x,y) */
-uniform vec2      mapRepeat;
 uniform vec2      mapOffset;
 uniform vec2      mapTexel;   /** 1/texSize (set from JS) */
 
@@ -109,8 +109,8 @@ float fxmTokenMaskAlphaSampleUv(vec2 uv) {
 void main(void) {
   vec4 src = texture2D(uSampler, vTextureCoord);
 
-  /** SCREEN position in CSS px (match Color) */
-  vec2 screenPx = outputFrame.xy + vTextureCoord * outputFrame.zw;
+  /** Pixi normalizes texture coordinates against the entire input, including any padding. */
+  vec2 screenPx = outputFrame.xy + vTextureCoord * inputSize.xy;
   vec2 snapPx   = screenPx - camFrac;
 
   /** ---- Region/suppression mask ---- */
@@ -150,7 +150,7 @@ void main(void) {
 
   /** ---- Region edge fade (percent or absolute) ---- */
   float fadeEdge = 1.0;
-  vec2  pW       = applyCssToWorld((uRegionShape < 0) ? screenPx : snapPx);
+  vec2  pW       = applyCssToWorld(snapPx);
 
   if (uUsePct > 0.5) {
     float pct = clamp(uFadePct, 0.0, 1.0);
@@ -181,8 +181,8 @@ void main(void) {
   float weight = clamp(inMask * strength * fadeEdge, 0.0, 1.0);
   if (weight <= 0.0001) { gl_FragColor = src; return; }
 
-  /** ---- Displacement with tile-edge seam avoidance ---- */
-  vec2 uvBase   = vTextureCoord * mapRepeat + mapOffset;
+  /** Keep the ripple spacing constant on screen. The offset includes camera travel and animation. */
+  vec2 uvBase   = screenPx / viewSize + mapOffset;
   vec2 uvA      = wrapUV(uvBase);
   vec2 uvB      = wrapUV(uvBase + vec2(0.5, 0.0));
   vec2 pad      = max(mapTexel * 0.5, vec2(0.00025));
@@ -194,8 +194,7 @@ void main(void) {
   vec2 disp     = ((dispA + dispB) * 0.5) - 0.5;
   vec2 dispPx   = disp * mapScale;
 
-  vec2 uvOffset = dispPx / max(viewSize, vec2(1.0));
-  vec2 duv      = vTextureCoord + uvOffset;
+  vec2 duv = clamp(vTextureCoord + dispPx * inputSize.zw, inputClamp.xy, inputClamp.zw);
 
   vec4 displaced = texture2D(uSampler, duv);
 
