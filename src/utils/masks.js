@@ -70,7 +70,6 @@ import {
   getDocumentLevelsSet,
   getSceneLevels,
   getTileOcclusionModes,
-  dispatchCanvasPointerMoveNow,
   inferVisibleLevelForDocument,
   isDocumentOnCurrentCanvasLevel,
   syncCanvasNativeWeatherOcclusionState,
@@ -3323,17 +3322,14 @@ export function hasActiveRadialRestrictWeatherTilesForMask(kind = "weather", { i
  * @param {object} [options]
  * @param {boolean} [options.includeOffscreen]
  * @param {boolean} [options.forceDirty]
- * @param {boolean} [options.dispatchPointerMove]
  * @param {boolean} [options.presyncedCoreState]
  * @returns {boolean}
  */
 export function syncActiveRadialRestrictWeatherTileMasksForCamera(
   kind = "weather",
-  { includeOffscreen = true, forceDirty = true, dispatchPointerMove = false, presyncedCoreState = false } = {},
+  { includeOffscreen = true, forceDirty = true, presyncedCoreState = false } = {},
 ) {
   if (!hasActiveRadialRestrictWeatherTilesForMask(kind, { includeOffscreen })) return false;
-
-  if (dispatchPointerMove) dispatchCanvasPointerMoveNow();
 
   const activeCanvas = globalThis.canvas ?? null;
   try {

@@ -28,7 +28,6 @@ export {
   getForcedDeletionOperator,
   getForcedReplacementOperator,
   installTileRefreshStateGuard,
-  installCanvasPanAfterHook,
   getCanvasLevel,
   getSceneLevelTexturePlan,
   clearSceneLevelTexturePlanCache,

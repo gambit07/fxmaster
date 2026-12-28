@@ -12,7 +12,6 @@ import {
   coalesceNextFrame,
   getRegionEffectPlaceablesForCurrentView,
   hasActiveRadialRestrictWeatherTilesForMask,
-  installCanvasPanAfterHook,
   syncActiveRadialRestrictWeatherTileMasksForCamera,
   updateSceneControlHighlights,
 } from "../utils.js";
@@ -27,8 +26,6 @@ import { PARAMETER_RANGE_MIGRATION_VERSION } from "../migrations/parameter-range
 import { FilterEffectsSceneManager } from "../filter-effects/filter-effects-scene-manager.js";
 import { invalidateEffectStackCache } from "../common/effect-stack.js";
 import { SceneMaskManager } from "../common/base-effects-scene-manager.js";
-
-const POST_CANVAS_PAN_RADIAL_FOLLOWUP_DELAY_MS = 10;
 
 /**
  * Read one-shot API effect render options from the same scene update that changed the effect flags.
@@ -133,7 +130,7 @@ export function registerSceneHooks(ctx) {
             module: "Gambit's FXMaster",
             version,
           })}</h3>
-            <p style="font-size: 1em;">New Wind filter in FXMaster! The Wind filter can interact with many other filters and particles, globally changing their direction when their Synchronized Direction parameter is turned on, Ex: Autumn Leaves can change direction automatically with the Wind effect. The Wind Painting parameter can be used to paint on the canvas for trees, bushes, flags, and more. Painting these areas will also cause them to move with the flow of the wind for realistic sway and distortion! Many app menu design tweaks to hopefully improve user experience and make things a bit more visually straightforward to find. Various updates to improve effect defaults.</p><p style="font-size: 1em;">Please check out the <a href= "https://github.com/gambit07/fxmaster/releases/latest" target="_blank" style="color: #dd6b20; text-decoration: none; font-weight: bold;">Release Notes</a> for more detail.</p><ul><li>If you'd like to support my development time and get access to these modules <ul><li><a href="https://foundryvtt.com/packages/fxmaster-plus" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's FXMaster+</a></li><li><a href="https://foundryvtt.com/packages/gambitsGames" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Games</a></li><li><a href="https://foundryvtt.com/packages/gambitsAssetPreviewer" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Asset Previewer</a></li><li><a href="https://foundryvtt.com/packages/gambitsImageViewer" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Image Viewer</a></li><li><a href="https://foundryvtt.com/packages/gambitsEnhancedDrawing" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Enhanced Drawing (Early Access)</a></li></ul>Please consider supporting the project on <a href="https://patreon.com/GambitsLounge" target="_blank" style="color: #dd6b20; text-decoration: none; font-weight: bold;">Patreon</a>.</li><li><b>FXMaster+</b> adds an additional <b>20+</b> effects to FXMaster! FXMaster+ also allows you to quickly build your own Particle Effects for even more flexibility.</li><li>If you are a <b>NEW</b> FXMaster user: Checkout the <a href="#" data-fxmaster-action="open-overview" style="color: #2dbcff; text-decoration: none; font-weight: bold;">FXMaster Overview</a></li><li>If you have any questions about the module feel free to join the <a href= "https://discord.gg/YvxHrJ4tVu" target="_blank" style="color: #4e5d94; text-decoration: none; font-weight: bold;">Discord</a>!</li></ul></div>
+            <p style="font-size: 1em;">**8.6.1: Resolved bug with a synthetic pointer move event that could cause significant lag in worlds where existing processing delays were present.** New Wind filter in FXMaster! The Wind filter can interact with many other filters and particles, globally changing their direction when their Synchronized Direction parameter is turned on, Ex: Autumn Leaves can change direction automatically with the Wind effect. The Wind Painting parameter can be used to paint on the canvas for trees, bushes, flags, and more. Painting these areas will also cause them to move with the flow of the wind for realistic sway and distortion! Many app menu design tweaks to hopefully improve user experience and make things a bit more visually straightforward to find. Various updates to improve effect defaults.</p><p style="font-size: 1em;">Please check out the <a href= "https://github.com/gambit07/fxmaster/releases/latest" target="_blank" style="color: #dd6b20; text-decoration: none; font-weight: bold;">Release Notes</a> for more detail.</p><ul><li>If you'd like to support my development time and get access to these modules <ul><li><a href="https://foundryvtt.com/packages/fxmaster-plus" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's FXMaster+</a></li><li><a href="https://foundryvtt.com/packages/gambitsGames" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Games</a></li><li><a href="https://foundryvtt.com/packages/gambitsAssetPreviewer" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Asset Previewer</a></li><li><a href="https://foundryvtt.com/packages/gambitsImageViewer" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Image Viewer</a></li><li><a href="https://foundryvtt.com/packages/gambitsEnhancedDrawing" target="_blank" style="color: #CC66CC; text-decoration: none; font-weight: bold;">Gambit's Enhanced Drawing (Early Access)</a></li></ul>Please consider supporting the project on <a href="https://patreon.com/GambitsLounge" target="_blank" style="color: #dd6b20; text-decoration: none; font-weight: bold;">Patreon</a>.</li><li><b>FXMaster+</b> adds an additional <b>20+</b> effects to FXMaster! FXMaster+ also allows you to quickly build your own Particle Effects for even more flexibility.</li><li>If you are a <b>NEW</b> FXMaster user: Checkout the <a href="#" data-fxmaster-action="open-overview" style="color: #2dbcff; text-decoration: none; font-weight: bold;">FXMaster Overview</a></li><li>If you have any questions about the module feel free to join the <a href= "https://discord.gg/YvxHrJ4tVu" target="_blank" style="color: #4e5d94; text-decoration: none; font-weight: bold;">Discord</a>!</li></ul></div>
       `;
       ChatMessage.create({ content });
       game.settings.set(packageId, "releaseMessage", version);
@@ -219,81 +216,35 @@ export function registerSceneHooks(ctx) {
     }
   });
 
+  /** Refresh masks after Foundry finishes panning. Dispatching pointer events here can re-enter an active drag. */
   const requestViewMaskRefresh = coalesceNextFrame(
-    function requestViewMaskRefresh() {
-      if (!isEnabled()) return;
+    function refreshViewMasks() {
+      if (!isEnabled() || !canvas?.ready) return;
 
-      const hasRadialRestriction = hasActiveRadialRestrictWeatherTilesForMask("all", {
-        includeOffscreen: true,
-      });
-      const filterMaskNeedsRefresh =
-        hasRadialRestriction || SceneMaskManager.instance.usesWorldAtlas?.("filters") !== true;
-      const particleMaskNeedsRefresh =
-        hasRadialRestriction || SceneMaskManager.instance.usesWorldAtlas?.("particles") !== true;
+      const hasRadialRestriction = hasActiveRadialRestrictWeatherTilesForMask("all", { includeOffscreen: true });
+      if (hasRadialRestriction) {
+        try {
+          syncActiveRadialRestrictWeatherTileMasksForCamera("all", { includeOffscreen: true });
+        } catch (err) {
+          logger.debug("FXMaster:", err);
+        }
+      }
 
-      const filterTickerHandlesCamera =
-        !hasRadialRestriction && FilterEffectsSceneManager.instance.handlesCameraMaskRefresh === true;
-      const particleTickerHandlesCamera =
-        !hasRadialRestriction && canvas?.particleeffects?.handlesCameraMaskRefresh === true;
-      if (ctx.sceneHasAnySceneFilters() && filterMaskNeedsRefresh && !filterTickerHandlesCamera) {
-        ctx.requestFilterSuppressionRefresh();
-      }
-      if (ctx.sceneHasAnySceneParticles() && particleMaskNeedsRefresh && !particleTickerHandlesCamera) {
-        ctx.requestSceneParticlesSuppressionRefresh();
-      }
+      const refreshFilters =
+        hasRadialRestriction ||
+        (FilterEffectsSceneManager.instance.handlesCameraMaskRefresh !== true &&
+          SceneMaskManager.instance.usesWorldAtlas?.("filters") !== true);
+      const refreshParticles =
+        hasRadialRestriction ||
+        (canvas.particleeffects?.handlesCameraMaskRefresh !== true &&
+          SceneMaskManager.instance.usesWorldAtlas?.("particles") !== true);
+
+      if (refreshFilters && ctx.sceneHasAnySceneFilters()) ctx.requestFilterSuppressionRefresh();
+      if (refreshParticles && ctx.sceneHasAnySceneParticles()) ctx.requestSceneParticlesSuppressionRefresh();
     },
     { key: "fxm:view:maskRefresh" },
   );
 
-  let postCanvasPanRadialFollowupTimer = null;
-
-  const schedulePostCanvasPanRadialFollowup = () => {
-    if (postCanvasPanRadialFollowupTimer !== null) return;
-    const setTimer = globalThis.setTimeout ?? setTimeout;
-    postCanvasPanRadialFollowupTimer = setTimer(() => {
-      postCanvasPanRadialFollowupTimer = null;
-      runPostCanvasPanRadialSync({ dispatchPointerMove: false, scheduleFollowup: false });
-    }, POST_CANVAS_PAN_RADIAL_FOLLOWUP_DELAY_MS);
-  };
-
-  const runPostCanvasPanRadialSync = ({ dispatchPointerMove = true, scheduleFollowup = true } = {}) => {
-    if (!isEnabled()) return;
-    if (!hasActiveRadialRestrictWeatherTilesForMask("all", { includeOffscreen: true })) return;
-
-    try {
-      syncActiveRadialRestrictWeatherTileMasksForCamera("all", {
-        includeOffscreen: true,
-        dispatchPointerMove,
-      });
-    } catch (err) {
-      logger.debug("FXMaster:", err);
-    }
-
-    requestViewMaskRefresh();
-    requestViewMaskRefresh.flush?.();
-
-    if (scheduleFollowup) schedulePostCanvasPanRadialFollowup();
-  };
-
-  const requestPostCanvasPanRadialSync = () => runPostCanvasPanRadialSync();
-
-  let postCanvasPanHookInstalled = installCanvasPanAfterHook(requestPostCanvasPanRadialSync);
-
-  const handleCanvasViewChange = () => {
-    if (!isEnabled()) return;
-
-    if (postCanvasPanHookInstalled && hasActiveRadialRestrictWeatherTilesForMask("all", { includeOffscreen: true })) {
-      return;
-    }
-
-    requestViewMaskRefresh();
-  };
-
-  Hooks.on("canvasPan", handleCanvasViewChange);
-
-  Hooks.once("ready", () => {
-    if (!postCanvasPanHookInstalled) {
-      postCanvasPanHookInstalled = installCanvasPanAfterHook(requestPostCanvasPanRadialSync);
-    }
-  });
+  Hooks.on("canvasPan", requestViewMaskRefresh);
+  Hooks.on("canvasTearDown", requestViewMaskRefresh.cancel);
 }
